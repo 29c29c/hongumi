@@ -82,7 +82,7 @@ async function request(
     );
   }
 }
-export async function searchSource(q: string, offset = 0) {
+export async function searchSourcePage(q: string, offset = 0) {
   const data = await request("/search", {
     q,
     offset: String(offset),
@@ -135,24 +135,36 @@ export async function resolveShare(text: string) {
   const data = await request("/share/resolve", { text });
   return sourceId.parse(data.series_id);
 }
+function chineseSeason(n: number) {
+  const digits = "零一二三四五六七八九";
+  return n < 10
+    ? digits[n]
+    : `${n >= 20 ? digits[Math.floor(n / 10)] : ""}十${n % 10 ? digits[n % 10] : ""}`;
+}
 export async function seasonCandidates(
   item: SourceSeason,
   knownNumbers: number[] = [],
 ) {
-  // Hongguo search mixes matches with an effectively unbounded recommendation tail.
-  // Use bounded, targeted candidate searches instead of pretending this is a full catalogue.
-  // /seasons suppresses errors, so independent direct searches must also succeed.
-  const base = parseSeason(item.title).base;
-  const next = Math.max(1, ...knownNumbers, parseSeason(item.title).number) + 1;
-  const [related, broad, exactSeason, exactPart] = await Promise.all([
+  const parsed = parseSeason(item.title);
+  const base = parsed.base
+    .normalize("NFKC")
+    .replace(/[\p{P}\p{S}]/gu, "")
+    .trim();
+  const next = Math.min(99, Math.max(1, ...knownNumbers, parsed.number) + 1);
+  const [related, ...pages] = await Promise.all([
     request("/seasons", {
       series_id: item.sourceId,
       title: item.title,
       any: "1",
     }),
-    searchSource(base),
-    searchSource(`${base}第${next}季`),
-    searchSource(`${base}第${next}部`),
+    // The upstream treats 第二季, 第2季, and a bare 2 differently. Keep all variants.
+    ...[
+      base,
+      `${base}${next}`,
+      `${base}第${chineseSeason(next)}季`,
+      `${base}第${next}季`,
+      `${base}第${chineseSeason(next)}部`,
+    ].map((q) => searchSourcePage(q)),
   ]);
   if (!Array.isArray(related.seasons))
     throw new Error("红果关联季度响应格式异常");
@@ -167,23 +179,60 @@ export async function seasonCandidates(
     )
       map.set(x.sourceId, x);
   };
-  [
-    ...related.seasons.map(sourceItem),
-    ...broad.items,
-    ...exactSeason.items,
-    ...exactPart.items,
-  ].forEach(include);
-  // Read at most two continuation pages, stopping once a page yields no new relevant match.
-  let page = broad;
+  related.seasons.map(sourceItem).forEach(include);
+  pages.forEach((page) => page.items.forEach(include));
+  // Also look ahead using the largest explicit season discovered in this batch.
+  const largest = Math.max(
+    parsed.number,
+    ...[...map.values()].map((x) => parseSeason(x.title).number),
+  );
+  if (largest >= next && largest < 99) {
+    const further = await searchSourcePage(`${base}${largest + 1}`);
+    further.items.forEach(include);
+  }
+  let page = pages[0];
   for (let n = 0; page.hasMore && n < 2; n++) {
-    if (page.nextOffset <= 0) throw new Error("季度搜索分页游标异常");
-    const size = map.size;
     const previousOffset = page.nextOffset;
-    page = await searchSource(base, previousOffset);
+    if (previousOffset <= 0) throw new Error("季度搜索分页游标异常");
+    const size = map.size;
+    page = await searchSourcePage(base, previousOffset);
     if (page.hasMore && page.nextOffset <= previousOffset)
       throw new Error("季度搜索分页游标没有前进");
     page.items.forEach(include);
     if (map.size === size) break;
   }
   return [...map.values()];
+}
+export async function searchSource(q: string, offset = 0) {
+  const page = await searchSourcePage(q, offset);
+  if (offset !== 0) return { ...page, warning: "" };
+  const queryBase = normalize(parseSeason(q).base);
+  const anchor = page.items.find(
+    (x) => normalize(parseSeason(x.title).base) === queryBase,
+  );
+  if (!anchor) return { ...page, warning: "" };
+  try {
+    const candidates = await seasonCandidates(anchor);
+    const items = new Map(page.items.map((x) => [x.sourceId, x]));
+    candidates.forEach((x) => items.set(x.sourceId, x));
+    const exact = (x: SourceSeason) =>
+      normalize(parseSeason(x.title).base) ===
+      normalize(parseSeason(anchor.title).base);
+    return {
+      ...page,
+      items: [...items.values()].sort(
+        (a, b) =>
+          Number(exact(b)) - Number(exact(a)) ||
+          (exact(a) && exact(b)
+            ? parseSeason(a.title).number - parseSeason(b.title).number
+            : 0),
+      ),
+      warning: "",
+    };
+  } catch (e) {
+    return {
+      ...page,
+      warning: `搜索结果已返回，但补查其他季度失败：${e instanceof Error ? e.message : "请求失败"}`,
+    };
+  }
 }

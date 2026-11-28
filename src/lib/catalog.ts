@@ -4,7 +4,7 @@ import type { Tx } from "./db";
 import {
   detailSource,
   seasonCandidates,
-  searchSource,
+  searchSourcePage,
   type SourceDetail,
   type SourceSeason,
 } from "./upstream";
@@ -23,6 +23,23 @@ export async function saveDetail(
   });
   const parsed = parseSeason(detail.title);
   if (!seriesId) seriesId = previous?.seriesId;
+  if (!seriesId && normalize(detail.producer)) {
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`series-base:${normalize(parsed.base)}`}))::text`;
+    const targets = await tx.series.findMany({
+      where: { normalizedTitle: normalize(parsed.base), mergedIntoId: null },
+      include: { seasons: true },
+    });
+    const matches = targets.filter(
+      (s) =>
+        normalize(s.producer) === normalize(detail.producer) &&
+        !s.seasons.some((season) => season.number === parsed.number) &&
+        (parsed.explicit ||
+          s.seasons.some(
+            (season) => season.explicitNumber && season.number > 1,
+          )),
+    );
+    if (matches.length === 1) seriesId = matches[0].id;
+  }
   if (!seriesId) {
     const series = await tx.series.create({
       data: {
@@ -60,8 +77,11 @@ export async function saveDetail(
       summary: detail.summary,
       cover: detail.cover,
       producer: detail.producer || previous?.producer || "",
-      number: parsed.number,
-      explicitNumber: parsed.explicit,
+      number:
+        !parsed.explicit && previous?.explicitNumber
+          ? previous.number
+          : parsed.number,
+      explicitNumber: parsed.explicit || Boolean(previous?.explicitNumber),
       episodeCount: detail.episodeCount,
       sourceStatus: detail.status,
       metadata: JSON.parse(JSON.stringify(detail.metadata)),
@@ -73,15 +93,29 @@ export async function saveDetail(
 export async function importSeason(sourceId: string, query?: string) {
   try {
     const detail = await detailSource(sourceId);
-    const search = await searchSource(query || detail.title);
-    const list = search.items.find((s) => s.sourceId === sourceId);
+    const search = await searchSourcePage(query || detail.title);
+    let list = search.items.find((s) => s.sourceId === sourceId);
+    // Expanded search can surface a sequel missing from the original query page.
+    // Its detail often lacks copyright, so enrich again using its exact title.
+    if (!list && query)
+      list = (await searchSourcePage(detail.title)).items.find(
+        (s) => s.sourceId === sourceId,
+      );
     if (list) {
       detail.producer ||= list.producer;
       detail.cover ||= list.cover;
     }
-    return await db.$transaction((tx) => saveDetail(tx, detail), {
+    const season = await db.$transaction((tx) => saveDetail(tx, detail), {
       timeout: 30000,
     });
+    // Discovery is part of importing, not contingent on a subscription. A source
+    // failure must not roll back the imported entry or existing personal records.
+    try {
+      await discoverSeries(season.seriesId);
+    } catch {
+      /* persisted on Series.syncError */
+    }
+    return season;
   } catch (e) {
     await db.season.updateMany({
       where: { sourceId },
@@ -150,7 +184,10 @@ export async function discoverSeries(seriesId: string) {
         c,
         series.seasons.map((s) => s.number),
       );
-      if (match.auto) {
+      if (
+        match.auto &&
+        !series.seasons.some((s) => s.sourceId === c.sourceId)
+      ) {
         const known = await db.seasonCandidate.findUnique({
           where: { seriesId_sourceId: { seriesId, sourceId: c.sourceId } },
         });

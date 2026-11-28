@@ -58,6 +58,11 @@ export default async function Search({
                 {error}。已收录条目仍可访问，请稍后重试。
               </p>
             ) : null}
+            {result?.warning ? (
+              <p role="status" className="error">
+                {result.warning}
+              </p>
+            ) : null}
             {result?.items.map((item) => (
               <article className="season-row" key={item.sourceId}>
                 <Cover season={item} small />

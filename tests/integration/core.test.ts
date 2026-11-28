@@ -41,6 +41,7 @@ const fixture = (
   episode_cnt: 3,
   abstract: "仅用于测试的虚构数据",
 });
+let regressionSearch = false;
 let available = [fixture(1), fixture(2)],
   sourceFail = false;
 const server = createServer((req, res) => {
@@ -58,7 +59,11 @@ const server = createServer((req, res) => {
   if (url.pathname === "/search") {
     res.end(
       JSON.stringify({
-        results: available,
+        results: regressionSearch
+          ? /(?:第二季|2)/.test(url.searchParams.get("q") || "")
+            ? available
+            : available.slice(0, 1)
+          : available,
         has_more: false,
         next_offset: available.length,
       }),
@@ -68,9 +73,11 @@ const server = createServer((req, res) => {
   if (url.pathname === "/seasons") {
     res.end(
       JSON.stringify({
-        seasons: available.filter(
-          (s) => s.series_id !== url.searchParams.get("series_id"),
-        ),
+        seasons: regressionSearch
+          ? []
+          : available.filter(
+              (s) => s.series_id !== url.searchParams.get("series_id"),
+            ),
       }),
     );
     return;
@@ -86,7 +93,7 @@ const server = createServer((req, res) => {
     }
     res.end(
       JSON.stringify({
-        meta: item,
+        meta: regressionSearch ? { ...item, copyright: "" } : item,
         episodes: [1, 2, 3].map((n) => ({
           vid: `${item.series_id}-ep${n}`,
           index: n,
@@ -677,4 +684,62 @@ test("个人收藏分页稳定保留分类，空分类与越界页可访问", as
     profileOptions({ status: "ON_HOLD" }),
   );
   assert.equal(empty.sections[0].items.length, 0);
+});
+
+test("普通搜索漏续季时补查中文季数/裸数字，收录第一季即关联其余季度", async () => {
+  const old = available;
+  regressionSearch = true;
+  available = [
+    fixture(90, "回归测试！", "回归制作方"),
+    fixture(91, "回归测试！第二季", "回归制作方"),
+    fixture(92, "回归测试！第三季", "回归制作方"),
+    fixture(93, "回归测试！第四季", "回归制作方"),
+  ];
+  try {
+    const { searchSource, searchSourcePage } =
+      await import("../../src/lib/upstream");
+    assert.equal((await searchSourcePage("回归测试")).items.length, 1);
+    assert.equal((await searchSource("回归测试")).items.length, 4);
+    const first = await importSeason("test-season-90");
+    const seasons = await db.season.findMany({
+      where: { seriesId: first.seriesId },
+      orderBy: { number: "asc" },
+    });
+    assert.deepEqual(
+      seasons.map((s) => s.number),
+      [1, 2, 3, 4],
+    );
+    assert.equal(
+      await db.subscription.count({ where: { seriesId: first.seriesId } }),
+      0,
+    );
+    await db.season.update({
+      where: { sourceId: "test-season-91" },
+      data: { producer: "" },
+    });
+    await importSeason("test-season-91", "回归测试");
+    assert.equal(
+      (
+        await db.season.findUniqueOrThrow({
+          where: { sourceId: "test-season-91" },
+        })
+      ).producer,
+      "回归制作方",
+    );
+    assert.equal(
+      (
+        await db.season.findUniqueOrThrow({
+          where: { sourceId: "test-season-91" },
+        })
+      ).seriesId,
+      first.seriesId,
+    );
+    assert.equal(
+      await db.season.count({ where: { seriesId: first.seriesId } }),
+      4,
+    );
+  } finally {
+    regressionSearch = false;
+    available = old;
+  }
 });
