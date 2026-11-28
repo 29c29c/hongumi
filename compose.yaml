@@ -1,0 +1,77 @@
+services:
+  db:
+    image: postgres:17-bookworm
+    environment:
+      POSTGRES_DB: hongumi
+      POSTGRES_USER: hongumi
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 设置数据库密码}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hongumi -d hongumi"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+  hongguo:
+    build:
+      context: upstream
+      args:
+        HONGGUO_COMMIT: c8b6c61e709fec5145490fbcb77fbca30eaa199d
+    volumes:
+      - hongguo-identity:/app/server/config
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+  web:
+    build: .
+    image: hongumi:local
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://hongumi:${POSTGRES_PASSWORD}@db:5432/hongumi
+      HONGGUO_URL: http://hongguo:8000
+      NODE_ENV: production
+    command: ["sh", "-c", "npm run db:migrate && npm start"]
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      db: { condition: service_healthy }
+      hongguo: { condition: service_healthy }
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 45s
+    restart: unless-stopped
+  worker:
+    build: .
+    image: hongumi:local
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://hongumi:${POSTGRES_PASSWORD}@db:5432/hongumi
+      HONGGUO_URL: http://hongguo:8000
+      NODE_ENV: production
+    command: ["npm", "run", "worker"]
+    depends_on:
+      web: { condition: service_healthy }
+    restart: unless-stopped
+volumes:
+  postgres-data:
+  hongguo-identity:

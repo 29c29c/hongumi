@@ -1,0 +1,680 @@
+import "dotenv/config";
+import { before, after, test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { db } from "../../src/lib/db";
+import { execute } from "../../src/lib/commands";
+import {
+  hash,
+  passwordHash,
+  checkPassword,
+  newSession,
+  sessionUser,
+} from "../../src/lib/auth";
+import {
+  importSeason,
+  subscribe,
+  discoverSeries,
+  approveCandidate,
+} from "../../src/lib/catalog";
+import { visibleCollection, publicReviews } from "../../src/lib/queries";
+import {
+  getProfileCollections,
+  profileOptions,
+  profileName,
+  profileStatusOrder,
+} from "../../src/lib/profile";
+import { deliverMail } from "../../src/lib/mail";
+import { tick } from "../../src/lib/worker";
+import type { User } from "@prisma/client";
+if (!process.env.DATABASE_URL?.split("?")[0].endsWith("_test"))
+  throw new Error("Integration tests require a dedicated _test database");
+const fixture = (
+  n: number,
+  title = `测试故事第${n}季`,
+  producer = "测试制作方",
+) => ({
+  series_id: `test-season-${n}`,
+  title,
+  copyright: producer,
+  cover: "",
+  episode_cnt: 3,
+  abstract: "仅用于测试的虚构数据",
+});
+let available = [fixture(1), fixture(2)],
+  sourceFail = false;
+const server = createServer((req, res) => {
+  const url = new URL(req.url!, "http://test");
+  res.setHeader("content-type", "application/json");
+  if (sourceFail && url.pathname !== "/api-key") {
+    res.statusCode = 502;
+    res.end("{}");
+    return;
+  }
+  if (url.pathname === "/api-key") {
+    res.end(JSON.stringify({ api_key: "test-key" }));
+    return;
+  }
+  if (url.pathname === "/search") {
+    res.end(
+      JSON.stringify({
+        results: available,
+        has_more: false,
+        next_offset: available.length,
+      }),
+    );
+    return;
+  }
+  if (url.pathname === "/seasons") {
+    res.end(
+      JSON.stringify({
+        seasons: available.filter(
+          (s) => s.series_id !== url.searchParams.get("series_id"),
+        ),
+      }),
+    );
+    return;
+  }
+  if (url.pathname === "/episodes") {
+    const item = available.find(
+      (s) => s.series_id === url.searchParams.get("series_id"),
+    );
+    if (!item) {
+      res.statusCode = 404;
+      res.end("{}");
+      return;
+    }
+    res.end(
+      JSON.stringify({
+        meta: item,
+        episodes: [1, 2, 3].map((n) => ({
+          vid: `${item.series_id}-ep${n}`,
+          index: n,
+          title: `第${n}集`,
+          duration: 90,
+        })),
+      }),
+    );
+    return;
+  }
+  res.statusCode = 404;
+  res.end("{}");
+});
+let admin: User,
+  a: User,
+  b: User,
+  seasonId: string,
+  seriesId: string,
+  episodeId: string;
+before(async () => {
+  await db.$executeRawUnsafe(
+    'TRUNCATE "User", "Invitation", "Series", "Season", "Episode", "Collection", "Progress", "Review", "Subscription", "SeasonCandidate", "Notification", "MailJob", "Session", "AuthToken", "RateLimit", "JobRun" CASCADE',
+  );
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  process.env.HONGGUO_URL = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const p = await passwordHash("integration-password");
+  admin = await db.user.create({
+    data: {
+      username: "testadmin",
+      email: "admin@test.invalid",
+      passwordHash: p,
+      role: "ADMIN",
+      verifiedAt: new Date(),
+    },
+  });
+  a = await db.user.create({
+    data: {
+      username: "alice",
+      email: "alice@test.invalid",
+      passwordHash: p,
+      verifiedAt: new Date(),
+    },
+  });
+  b = await db.user.create({
+    data: {
+      username: "bob",
+      email: "bob@test.invalid",
+      passwordHash: p,
+      verifiedAt: new Date(),
+    },
+  });
+  const [season, sameSeason] = await Promise.all([
+    importSeason("test-season-1"),
+    importSeason("test-season-1"),
+  ]);
+  assert.equal(season.id, sameSeason.id);
+  assert.equal(await db.series.count(), 1);
+  seasonId = season.id;
+  seriesId = season.seriesId;
+  episodeId = (
+    await db.episode.findFirstOrThrow({
+      where: { seasonId },
+      orderBy: { number: "asc" },
+    })
+  ).id;
+});
+after(async () => {
+  await db.$disconnect();
+  server.closeAllConnections();
+  await new Promise<void>((r) => server.close(() => r()));
+});
+test("密码、会话与邀请码并发消费；邮箱验证一次性", async () => {
+  assert.equal(
+    await checkPassword("integration-password", a.passwordHash),
+    true,
+  );
+  assert.equal(await checkPassword("wrong", a.passwordHash), false);
+  const session = await newSession(a.id);
+  assert.equal((await sessionUser(session.token))?.id, a.id);
+  assert.equal(await sessionUser("wrong"), null);
+  await db.invitation.create({
+    data: {
+      hash: hash("one-use-invite"),
+      expiresAt: new Date(Date.now() + 3600000),
+    },
+  });
+  const results = await Promise.allSettled(
+    [1, 2].map((i) =>
+      execute(
+        "register",
+        {
+          email: `invite${i}@test.invalid`,
+          username: `invite${i}`,
+          password: "valid-long-password",
+          invitation: "one-use-invite",
+        },
+        null,
+      ),
+    ),
+  );
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+  const mail = await db.mailJob.findFirstOrThrow({
+    where: { subject: "验证你的 Hongumi 邮箱" },
+  });
+  const token = new URL(mail.text.match(/http[^\s]+/)![0]).searchParams.get(
+    "token",
+  )!;
+  await execute("verify", { token }, null);
+  await assert.rejects(() => execute("verify", { token }, null));
+  const newUser = await db.user.findUniqueOrThrow({
+    where: { email: mail.to },
+  });
+  assert.ok(newUser.verifiedAt);
+});
+test("私密收藏、长评、单集吐槽不从公开查询暴露，归属由会话决定", async () => {
+  await execute(
+    "collection",
+    {
+      seasonId,
+      status: "DOING",
+      rating: 9,
+      private: true,
+      comment: "私密短评",
+    },
+    a,
+  );
+  await execute("episode.comment", { episodeId, comment: "私密单集吐槽" }, a);
+  await execute(
+    "review",
+    { seasonId, title: "私密长评", body: "仅所有者可见" },
+    a,
+  );
+  assert.equal(await visibleCollection(a.id, seasonId, b.id), null);
+  assert.ok(await visibleCollection(a.id, seasonId, a.id));
+  assert.equal((await publicReviews(seasonId)).length, 0);
+  assert.equal(
+    await db.progress.count({
+      where: {
+        episodeId,
+        user: { collections: { some: { seasonId, private: false } } },
+      },
+    }),
+    0,
+  );
+  await execute("progress", { episodeId, watched: true, userId: a.id }, b);
+  assert.equal(
+    (
+      await db.progress.findUniqueOrThrow({
+        where: { userId_episodeId: { userId: a.id, episodeId } },
+      })
+    ).watched,
+    false,
+  );
+  assert.equal(
+    (
+      await db.progress.findUniqueOrThrow({
+        where: { userId_episodeId: { userId: b.id, episodeId } },
+      })
+    ).watched,
+    true,
+  );
+  await assert.rejects(
+    () => execute("admin.invite", { maxUses: 1 }, b),
+    /管理员/,
+  );
+  await assert.rejects(
+    () => execute("progress", { episodeId, watched: true }, null),
+    /登录/,
+  );
+});
+test("进度、评分和评价分别保存，批量看到这里可撤销单集", async () => {
+  const third = await db.episode.findFirstOrThrow({
+    where: { seasonId, number: 3 },
+  });
+  await execute("progress.until", { episodeId: third.id }, a);
+  assert.equal(
+    await db.progress.count({
+      where: { userId: a.id, episode: { seasonId }, watched: true },
+    }),
+    3,
+  );
+  await execute("progress", { episodeId, watched: false }, a);
+  assert.equal(
+    await db.progress.count({
+      where: { userId: a.id, episode: { seasonId }, watched: true },
+    }),
+    2,
+  );
+  const c = await db.collection.findUniqueOrThrow({
+    where: { userId_seasonId: { userId: a.id, seasonId } },
+  });
+  assert.equal(c.rating, 9);
+  assert.equal(c.comment, "私密短评");
+  assert.equal(c.status, "DOING");
+  await execute(
+    "collection",
+    {
+      seasonId,
+      status: "DONE",
+      rating: 8,
+      private: false,
+      comment: "公开短评",
+    },
+    a,
+  );
+  assert.equal((await publicReviews(seasonId)).length, 1);
+  assert.equal(
+    (
+      await db.progress.findUniqueOrThrow({
+        where: { userId_episodeId: { userId: a.id, episodeId } },
+      })
+    ).comment,
+    "私密单集吐槽",
+  );
+});
+test("首次订阅建立基线不发历史通知，新季并发检查只通知一次", async () => {
+  await subscribe(a.id, seriesId);
+  assert.equal(await db.notification.count({ where: { userId: a.id } }), 0);
+  const second = await db.season.findUniqueOrThrow({
+    where: { sourceId: "test-season-2" },
+  });
+  assert.equal(second.seriesId, seriesId);
+  available.push(fixture(3));
+  await Promise.all([discoverSeries(seriesId), discoverSeries(seriesId)]);
+  assert.equal(await db.notification.count({ where: { userId: a.id } }), 1);
+  assert.equal(
+    await db.mailJob.count({
+      where: { dedupeKey: { startsWith: "notification:" } },
+    }),
+    1,
+  );
+  await discoverSeries(seriesId);
+  assert.equal(await db.notification.count({ where: { userId: a.id } }), 1);
+  assert.equal(
+    await db.collection.count({
+      where: { userId: a.id, season: { sourceId: "test-season-3" } },
+    }),
+    0,
+  );
+});
+test("相似剧名、缺制作方、编号冲突待审；拒绝后不重复提交", async () => {
+  available.push(
+    fixture(4, "测试故事4", ""),
+    fixture(5, "测试故事第二季", "测试制作方"),
+  );
+  await discoverSeries(seriesId);
+  const pending = await db.seasonCandidate.findMany({
+    where: { seriesId, status: "PENDING" },
+  });
+  assert.equal(pending.length, 2);
+  const rejected = pending.find((c) => c.sourceId === "test-season-5")!;
+  await execute("admin.reject", { id: rejected.id }, admin);
+  await discoverSeries(seriesId);
+  assert.equal(
+    (await db.seasonCandidate.findUniqueOrThrow({ where: { id: rejected.id } }))
+      .status,
+    "REJECTED",
+  );
+  const fourth = pending.find((c) => c.sourceId === "test-season-4")!;
+  await approveCandidate(fourth.id, 4);
+  assert.equal(await db.notification.count({ where: { userId: a.id } }), 2);
+  await assert.rejects(() => approveCandidate(fourth.id));
+});
+test("上游故障保存错误，不改变已同步数据，不误判无更新", async () => {
+  sourceFail = true;
+  const before = await db.series.findUniqueOrThrow({ where: { id: seriesId } });
+  await assert.rejects(() => discoverSeries(seriesId), /暂不可用/);
+  const after = await db.series.findUniqueOrThrow({ where: { id: seriesId } });
+  assert.equal(after.lastCheckedAt?.getTime(), before.lastCheckedAt?.getTime());
+  assert.ok(after.syncError);
+  assert.equal(
+    (
+      await db.collection.findUniqueOrThrow({
+        where: { userId_seasonId: { userId: a.id, seasonId } },
+      })
+    ).rating,
+    8,
+  );
+  sourceFail = false;
+});
+test("管理员纠正关联保留进度和评价，通知私有且仅可标记自己的", async () => {
+  const target = await db.series.create({
+    data: { title: "纠正系列", normalizedTitle: "纠正系列" },
+  });
+  await execute(
+    "admin.move",
+    { seasonId, seriesId: target.id, number: 1 },
+    admin,
+  );
+  assert.equal(
+    await db.progress.count({ where: { userId: a.id, episode: { seasonId } } }),
+    3,
+  );
+  assert.equal(await db.review.count({ where: { userId: a.id, seasonId } }), 1);
+  const n = await db.notification.findFirstOrThrow({ where: { userId: a.id } });
+  await execute("notification.read", { id: n.id }, b);
+  assert.equal(
+    (await db.notification.findUniqueOrThrow({ where: { id: n.id } })).readAt,
+    null,
+  );
+  await execute("notification.read", { id: n.id }, a);
+  assert.ok(
+    (await db.notification.findUniqueOrThrow({ where: { id: n.id } })).readAt,
+  );
+});
+test("并发邮件 worker 不重复领取；任务重启不重复创建通知", async () => {
+  const before = await db.notification.count();
+  await Promise.all([deliverMail(), deliverMail()]);
+  assert.equal(await db.mailJob.count({ where: { sentAt: null } }), 0);
+  await tick();
+  await tick();
+  assert.equal(await db.notification.count(), before);
+  assert.ok(await db.jobRun.count({ where: { finishedAt: { not: null } } }));
+});
+test("密码找回使旧会话失效并且令牌不可重用", async () => {
+  const session = await newSession(b.id);
+  await execute("request-reset", { email: b.email }, null);
+  const mail = await db.mailJob.findFirstOrThrow({
+    where: { to: b.email, subject: "重设 Hongumi 密码" },
+  });
+  const token = new URL(mail.text.match(/http[^\s]+/)![0]).searchParams.get(
+    "token",
+  )!;
+  await execute("reset", { token, password: "new-long-test-password" }, null);
+  assert.equal(await sessionUser(session.token), null);
+  await assert.rejects(() =>
+    execute("reset", { token, password: "new-long-test-password" }, null),
+  );
+  assert.equal(
+    await checkPassword(
+      "new-long-test-password",
+      (await db.user.findUniqueOrThrow({ where: { id: b.id } })).passwordHash,
+    ),
+    true,
+  );
+});
+test("最后一个季条目合并后迁移订阅、保留基线和旧系列跳转", async () => {
+  available.push(fixture(6, "独立测试剧第一季"));
+  const solo = await importSeason("test-season-6");
+  await db.subscription.create({
+    data: {
+      userId: b.id,
+      seriesId: solo.seriesId,
+      baselineIds: [solo.sourceId],
+    },
+  });
+  const before = await db.notification.count({ where: { userId: b.id } });
+  await execute(
+    "admin.move",
+    { seasonId: solo.id, seriesId, number: 6 },
+    admin,
+  );
+  const old = await db.series.findUniqueOrThrow({
+    where: { id: solo.seriesId },
+  });
+  assert.equal(old.mergedIntoId, seriesId);
+  assert.equal(
+    await db.subscription.count({ where: { seriesId: solo.seriesId } }),
+    0,
+  );
+  const transferred = await db.subscription.findUniqueOrThrow({
+    where: { userId_seriesId: { userId: b.id, seriesId } },
+  });
+  assert.ok(transferred.baselineIds.includes("test-season-6"));
+  assert.equal(
+    await db.notification.count({ where: { userId: b.id } }),
+    before,
+  );
+  await assert.rejects(() => subscribe(b.id, solo.seriesId), /已合并/);
+});
+test("关闭邮件提醒后只发站内通知", async () => {
+  await execute("settings", { emailNotifications: false }, b);
+  const before = await db.mailJob.count({
+    where: { to: b.email, dedupeKey: { startsWith: "notification:" } },
+  });
+  available.push(fixture(7));
+  await discoverSeries(seriesId);
+  assert.ok(await db.notification.count({ where: { userId: b.id } }));
+  assert.equal(
+    await db.mailJob.count({
+      where: { to: b.email, dedupeKey: { startsWith: "notification:" } },
+    }),
+    before,
+  );
+});
+test("SMTP 失败持久化退避、五次停止重试，管理员可恢复投递", async () => {
+  const original = process.env.SMTP_PORT;
+  process.env.SMTP_PORT = "1";
+  const job = await db.mailJob.create({
+    data: {
+      dedupeKey: "test:retry",
+      to: "smtp@test.invalid",
+      subject: "集成测试邮件",
+      text: "仅发送到本地测试收信器",
+    },
+  });
+  try {
+    await deliverMail();
+    let failed = await db.mailJob.findUniqueOrThrow({ where: { id: job.id } });
+    assert.equal(failed.attempts, 1);
+    assert.ok(failed.lastError);
+    assert.ok(failed.availableAt > new Date());
+    await db.mailJob.update({
+      where: { id: job.id },
+      data: { attempts: 4, availableAt: new Date() },
+    });
+    await deliverMail();
+    failed = await db.mailJob.findUniqueOrThrow({ where: { id: job.id } });
+    assert.equal(failed.attempts, 5);
+    assert.ok(failed.failedAt);
+  } finally {
+    process.env.SMTP_PORT = original;
+  }
+  await execute("admin.retry-mail", { id: job.id }, admin);
+  await deliverMail();
+  assert.ok(
+    (await db.mailJob.findUniqueOrThrow({ where: { id: job.id } })).sentAt,
+  );
+});
+
+test("个人主页五类分组、评分/短评/长评、进度和访客统计遵守私密设置", async () => {
+  const owner = await db.user.create({
+    data: {
+      username: "profile-owner",
+      email: "profile@test.invalid",
+      passwordHash: a.passwordHash,
+      verifiedAt: new Date(),
+    },
+  });
+  const series = await db.series.create({
+    data: { title: "个人主页测试", normalizedTitle: "个人主页测试" },
+  });
+  const titles = ["D测试", "C测试", "B测试", "A测试", "E测试", "PRIVATE条目"];
+  const ratings = [8, 2, 6, null, 9, 10];
+  for (let index = 0; index < titles.length; index++) {
+    const season = await db.season.create({
+      data: {
+        seriesId: series.id,
+        sourceId: `profile-${index}`,
+        title: titles[index],
+        episodeCount: 2,
+        episodes: {
+          create: [
+            { sourceId: `profile-${index}-1`, number: 1 },
+            { sourceId: `profile-${index}-2`, number: 2 },
+          ],
+        },
+      },
+    });
+    await db.collection.create({
+      data: {
+        userId: owner.id,
+        seasonId: season.id,
+        status: index === 5 ? "DONE" : profileStatusOrder[index],
+        private: index === 5,
+        rating: ratings[index],
+        comment: index === 5 ? "私密评价不应泄露" : "公开短评",
+      },
+    });
+    if (index === 0 || index === 5) {
+      await db.review.create({
+        data: {
+          userId: owner.id,
+          seasonId: season.id,
+          title: index === 5 ? "私密长评" : "公开长评",
+          body: "长评正文",
+        },
+      });
+      const episode = await db.episode.findFirstOrThrow({
+        where: { seasonId: season.id },
+      });
+      await db.progress.create({
+        data: { userId: owner.id, episodeId: episode.id, watched: true },
+      });
+    }
+  }
+  const publicProfile = await getProfileCollections(
+    owner.id,
+    b.id,
+    profileOptions({}),
+  );
+  assert.equal(publicProfile.total, 5);
+  assert.equal(publicProfile.counts.DONE, 1);
+  assert.equal(publicProfile.averageRating, 6.25);
+  assert.equal(publicProfile.ratingCount, 4);
+  assert.equal(publicProfile.sections.length, 5);
+  const doing = publicProfile.sections.find((s) => s.status === "DOING")!
+    .items[0];
+  assert.equal(doing.watched, 1);
+  assert.equal(doing.comment, "公开短评");
+  assert.equal(doing.review?.title, "公开长评");
+  assert.ok(!JSON.stringify(publicProfile).includes("PRIVATE条目"));
+  assert.ok(!JSON.stringify(publicProfile).includes("私密长评"));
+  const own = await getProfileCollections(
+    owner.id,
+    owner.id,
+    profileOptions({}),
+  );
+  assert.equal(own.total, 6);
+  assert.equal(own.counts.DONE, 2);
+  assert.equal(own.averageRating, 7);
+  for (const status of profileStatusOrder) {
+    const filtered = await getProfileCollections(
+      owner.id,
+      undefined,
+      profileOptions({ status }),
+    );
+    assert.ok(
+      filtered.sections[0].items.every(
+        (c) => c.status === status && !c.private,
+      ),
+    );
+  }
+  const byRating = await getProfileCollections(
+    owner.id,
+    undefined,
+    profileOptions({ status: "ALL", sort: "rating" }),
+  );
+  assert.deepEqual(
+    byRating.sections[0].items.map((c) => c.rating),
+    [9, 8, 6, 2, null],
+  );
+  const byTitle = await getProfileCollections(
+    owner.id,
+    undefined,
+    profileOptions({ status: "ALL", sort: "title" }),
+  );
+  assert.deepEqual(
+    byTitle.sections[0].items.map((c) => c.season.title),
+    ["A测试", "B测试", "C测试", "D测试", "E测试"],
+  );
+  assert.equal(
+    profileOptions({ status: "__proto__", sort: "unknown", page: "1.8" })
+      .status,
+    undefined,
+  );
+  assert.equal(profileName(encodeURIComponent("管理员")), "管理员");
+  assert.equal(profileName("管理员"), "管理员");
+  assert.equal(profileOptions({ page: "NaN" }).page, 1);
+  assert.equal(profileOptions({ page: "-2" }).page, 1);
+});
+test("个人收藏分页稳定保留分类，空分类与越界页可访问", async () => {
+  const owner = await db.user.findUniqueOrThrow({
+    where: { username: "profile-owner" },
+  });
+  const series = await db.series.findFirstOrThrow({
+    where: { title: "个人主页测试" },
+  });
+  for (let i = 0; i < 21; i++) {
+    const season = await db.season.create({
+      data: {
+        sourceId: `profile-page-${i}`,
+        title: `分页测试${i}`,
+        seriesId: series.id,
+      },
+    });
+    await db.collection.create({
+      data: { userId: owner.id, seasonId: season.id, status: "WISH" },
+    });
+  }
+  const first = await getProfileCollections(
+    owner.id,
+    undefined,
+    profileOptions({ status: "WISH", sort: "rating" }),
+  );
+  const second = await getProfileCollections(
+    owner.id,
+    undefined,
+    profileOptions({ status: "WISH", sort: "rating", page: "2" }),
+  );
+  assert.equal(first.filteredTotal, 22);
+  assert.equal(first.sections[0].items.length, 20);
+  assert.equal(second.sections[0].items.length, 2);
+  assert.ok(
+    !second.sections[0].items.some((c) =>
+      first.sections[0].items.some((item) => item.id === c.id),
+    ),
+  );
+  const beyond = await getProfileCollections(
+    owner.id,
+    undefined,
+    profileOptions({ status: "WISH", page: "999" }),
+  );
+  assert.equal(beyond.page, 2);
+  const empty = await getProfileCollections(
+    b.id,
+    undefined,
+    profileOptions({ status: "ON_HOLD" }),
+  );
+  assert.equal(empty.sections[0].items.length, 0);
+});

@@ -1,0 +1,213 @@
+generator client {
+  provider = "prisma-client-js"
+}
+datasource db {
+  provider = "postgresql"
+}
+enum Role {
+  USER
+  ADMIN
+}
+enum WatchStatus {
+  WISH
+  DOING
+  DONE
+  ON_HOLD
+  DROPPED
+}
+enum CandidateStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+model User {
+  id String @id @default(cuid())
+  username String @unique
+  email String @unique
+  passwordHash String
+  role Role @default(USER)
+  verifiedAt DateTime?
+  emailNotifications Boolean @default(true)
+  createdAt DateTime @default(now())
+  sessions Session[]
+  tokens AuthToken[]
+  collections Collection[]
+  progress Progress[]
+  reviews Review[]
+  subscriptions Subscription[]
+  notifications Notification[]
+}
+model Session {
+  hash String @id
+  userId String
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  expiresAt DateTime
+  @@index([expiresAt])
+}
+model AuthToken {
+  hash String @id
+  userId String
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  purpose String
+  expiresAt DateTime
+  @@index([userId, purpose])
+}
+model Invitation {
+  id String @id @default(cuid())
+  hash String @unique
+  maxUses Int @default(1)
+  usedCount Int @default(0)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+}
+model Series {
+  id String @id @default(cuid())
+  title String
+  normalizedTitle String
+  mergedIntoId String?
+  producer String @default("")
+  lastCheckedAt DateTime?
+  syncError String?
+  createdAt DateTime @default(now())
+  seasons Season[]
+  candidates SeasonCandidate[]
+  subscriptions Subscription[]
+  @@index([normalizedTitle, producer])
+}
+model Season {
+  id String @id @default(cuid())
+  sourceId String @unique
+  title String
+  summary String @default("")
+  cover String @default("")
+  producer String @default("")
+  episodeCount Int @default(0)
+  number Int @default(1)
+  explicitNumber Boolean @default(false)
+  sourceStatus String @default("")
+  metadata Json @default("{}")
+  syncedAt DateTime?
+  syncError String?
+  seriesId String
+  series Series @relation(fields:[seriesId], references:[id])
+  createdAt DateTime @default(now())
+  episodes Episode[]
+  collections Collection[]
+  reviews Review[]
+  notifications Notification[]
+  @@index([seriesId, number])
+}
+model Episode {
+  id String @id @default(cuid())
+  seasonId String
+  season Season @relation(fields:[seasonId], references:[id])
+  sourceId String
+  number Int
+  title String @default("")
+  duration Int @default(0)
+  progress Progress[]
+  @@unique([seasonId, sourceId])
+  @@unique([seasonId, number])
+}
+model Collection {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  seasonId String
+  season Season @relation(fields:[seasonId], references:[id])
+  status WatchStatus @default(DOING)
+  private Boolean @default(false)
+  rating Int?
+  comment String @default("")
+  updatedAt DateTime @updatedAt
+  @@unique([userId, seasonId])
+  @@index([userId, status])
+  @@index([seasonId, private])
+}
+model Progress {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  episodeId String
+  episode Episode @relation(fields:[episodeId], references:[id])
+  watched Boolean @default(false)
+  comment String @default("")
+  updatedAt DateTime @updatedAt
+  @@unique([userId, episodeId])
+}
+model Review {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  seasonId String
+  season Season @relation(fields:[seasonId], references:[id])
+  title String
+  body String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@unique([userId, seasonId])
+}
+model Subscription {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  seriesId String
+  series Series @relation(fields:[seriesId], references:[id])
+  baselineIds String[]
+  createdAt DateTime @default(now())
+  @@unique([userId, seriesId])
+}
+model SeasonCandidate {
+  id String @id @default(cuid())
+  seriesId String
+  series Series @relation(fields:[seriesId], references:[id])
+  sourceId String
+  title String
+  producer String @default("")
+  number Int @default(1)
+  status CandidateStatus @default(PENDING)
+  reason String
+  data Json
+  createdAt DateTime @default(now())
+  @@unique([seriesId, sourceId])
+  @@index([status])
+}
+model Notification {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  seasonId String
+  season Season @relation(fields:[seasonId], references:[id])
+  eventKey String
+  title String
+  readAt DateTime?
+  createdAt DateTime @default(now())
+  @@unique([userId, eventKey])
+}
+model MailJob {
+  id String @id @default(cuid())
+  dedupeKey String @unique
+  to String
+  subject String
+  text String
+  attempts Int @default(0)
+  availableAt DateTime @default(now())
+  sentAt DateTime?
+  failedAt DateTime?
+  lastError String?
+  createdAt DateTime @default(now())
+  @@index([sentAt, failedAt, availableAt])
+}
+model RateLimit {
+  key String @id
+  count Int @default(1)
+  expiresAt DateTime
+}
+model JobRun {
+  key String @id
+  startedAt DateTime @default(now())
+  finishedAt DateTime?
+  error String?
+  attempts Int @default(0)
+  availableAt DateTime @default(now())
+}

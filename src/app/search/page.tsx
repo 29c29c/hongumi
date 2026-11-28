@@ -1,0 +1,153 @@
+import Link from "next/link";
+import { db } from "@/lib/db";
+import { currentUser, rateLimit } from "@/lib/auth";
+import { searchSource } from "@/lib/upstream";
+import { Form, Hidden } from "@/components/form";
+import { Cover, Empty, Section } from "@/components/ui";
+export default async function Search({
+  searchParams,
+}: {
+  searchParams: Promise<{ q?: string; offset?: string }>;
+}) {
+  const { q: raw, offset: rawOffset } = await searchParams;
+  const q = (raw || "").trim().slice(0, 120),
+    offset = Math.max(0, Math.min(10000, Number(rawOffset) || 0));
+  const user = await currentUser();
+  let result: Awaited<ReturnType<typeof searchSource>> | null = null,
+    error = "";
+  if (q) {
+    try {
+      await rateLimit(`search:${user?.id || "public"}`, user ? 60 : 120, 60);
+      result = await searchSource(q, offset);
+    } catch (e) {
+      error = e instanceof Error ? e.message : "搜索失败";
+    }
+  }
+  const local = q
+    ? await db.season.findMany({
+        where: { title: { contains: q, mode: "insensitive" } },
+        take: 20,
+      })
+    : [];
+  const known = await db.season.findMany({
+    where: { sourceId: { in: result?.items.map((i) => i.sourceId) || [] } },
+    select: { id: true, sourceId: true },
+  });
+  const ids = new Map(known.map((i) => [i.sourceId, i.id]));
+  return (
+    <>
+      <div className="page-heading">
+        <h1>发现短剧</h1>
+      </div>
+      <form className="search-bar" action="/search">
+        <input
+          aria-label="搜索短剧"
+          name="q"
+          defaultValue={q}
+          placeholder="输入剧名，搜索红果短剧…"
+          maxLength={120}
+          required
+        />
+        <button className="primary">搜索</button>
+      </form>
+      <div className="two-columns">
+        <main>
+          <Section title={q ? `“${q}”的搜索结果` : "搜索你想看的故事"}>
+            {error ? (
+              <p className="error" role="alert">
+                {error}。已收录条目仍可访问，请稍后重试。
+              </p>
+            ) : null}
+            {result?.items.map((item) => (
+              <article className="season-row" key={item.sourceId}>
+                <Cover season={item} small />
+                <div className="row-body">
+                  <h3>
+                    {ids.has(item.sourceId) ? (
+                      <Link href={`/subject/${ids.get(item.sourceId)}`}>
+                        {item.title}
+                      </Link>
+                    ) : (
+                      item.title
+                    )}
+                  </h3>
+                  <p className="muted">
+                    {item.episodeCount} 集 / {item.producer || "制作方暂无"}
+                  </p>
+                  <p>{item.summary || "简介暂无"}</p>
+                  {ids.has(item.sourceId) ? (
+                    <Link href={`/subject/${ids.get(item.sourceId)}`}>
+                      查看条目 →
+                    </Link>
+                  ) : user ? (
+                    <Form command="import">
+                      <Hidden name="sourceId" value={item.sourceId} />
+                      <Hidden name="query" value={q} />
+                      <button>收录并查看</button>
+                    </Form>
+                  ) : (
+                    <Link href="/account">登录后收录 →</Link>
+                  )}
+                </div>
+              </article>
+            ))}
+            {!q ? (
+              <Empty>输入剧名开始搜索，也可以在右侧粘贴红果分享文案。</Empty>
+            ) : result?.items.length === 0 ? (
+              <Empty>没有找到匹配的短剧，试试别的关键词。</Empty>
+            ) : null}
+            <div className="pagination">
+              {offset > 0 ? (
+                <Link href={`/search?q=${encodeURIComponent(q)}`}>
+                  回到第一页
+                </Link>
+              ) : null}
+              {result?.hasMore ? (
+                <Link
+                  href={`/search?q=${encodeURIComponent(q)}&offset=${result.nextOffset}`}
+                >
+                  下一页 →
+                </Link>
+              ) : null}
+            </div>
+          </Section>
+          {local.length ? (
+            <Section title="本站已收录">
+              {local.map((s) => (
+                <p key={s.id}>
+                  <Link href={`/subject/${s.id}`}>{s.title}</Link>
+                </p>
+              ))}
+            </Section>
+          ) : null}
+        </main>
+        <aside>
+          <Section title="从红果分享导入">
+            {user ? (
+              <Form command="share">
+                <label>
+                  链接或分享文案
+                  <textarea
+                    name="text"
+                    rows={5}
+                    maxLength={4000}
+                    required
+                    placeholder="粘贴红果 App 复制的整段分享文案…"
+                  />
+                </label>
+                <button>解析并收录</button>
+              </Form>
+            ) : (
+              <p>
+                <Link href="/account">登录</Link>后可导入。
+              </p>
+            )}
+          </Section>
+          <p className="muted">
+            条目按需收录。数据暂不可用时，你的已有进度和评价会继续保存。
+          </p>
+        </aside>
+      </div>
+    </>
+  );
+}

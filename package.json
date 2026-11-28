@@ -1,0 +1,51 @@
+{
+  "name": "hongumi",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev --hostname 127.0.0.1",
+    "build": "prisma generate && next build",
+    "start": "next start --hostname 0.0.0.0",
+    "worker": "tsx scripts/worker.ts",
+    "db:migrate": "prisma migrate deploy",
+    "db:generate": "prisma generate",
+    "bootstrap": "tsx scripts/bootstrap.ts",
+    "probe": "tsx scripts/probe.ts",
+    "test": "tsx --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "test:integration": "node scripts/test-integration.mjs",
+    "local:infra": "node scripts/local-infra.mjs",
+    "source:dev": "node scripts/source-dev.mjs"
+  },
+  "dependencies": {
+    "@prisma/client": "7.10.1",
+    "dotenv": "^18.0.10",
+    "next": "16.4.6",
+    "nodemailer": "^10.6.1",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "tsx": "^4.20.0",
+    "zod": "^4.1.0",
+    "@prisma/adapter-pg": "7.10.1",
+    "pg": "^8.23.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.58.0",
+    "@types/node": "^22.0.0",
+    "@types/nodemailer": "^7.0.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "embedded-postgres": "19.0.0-beta.20",
+    "prisma": "7.10.1",
+    "smtp-server": "^3.21.7",
+    "typescript": "^5.9.0",
+    "@types/pg": "^8.15.0"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "overrides": {
+    "effect": "^3.22.1"
+  }
+}
