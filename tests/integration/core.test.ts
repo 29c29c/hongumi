@@ -1,3 +1,5 @@
+import { requestNovel, processCatalogJobs, recordAdaptation, saveNovel, visibleNovelCollection } from "../../src/lib/novels";
+import { novelDetail, invalidateNovelCache } from "../../src/lib/fanqie";
 import "dotenv/config";
 import { before, after, test } from "node:test";
 import assert from "node:assert/strict";
@@ -115,7 +117,7 @@ let admin: User,
   episodeId: string;
 before(async () => {
   await db.$executeRawUnsafe(
-    'TRUNCATE "User", "Invitation", "Series", "Season", "Episode", "Collection", "Progress", "Review", "Subscription", "SeasonCandidate", "Notification", "MailJob", "Session", "AuthToken", "RateLimit", "JobRun" CASCADE',
+    'TRUNCATE "CatalogJob", "Novel", "User", "Invitation", "Series", "Season", "Episode", "Collection", "Progress", "Review", "Subscription", "SeasonCandidate", "Notification", "MailJob", "Session", "AuthToken", "RateLimit", "JobRun" CASCADE',
   );
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   process.env.HONGGUO_URL = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -742,4 +744,106 @@ test("普通搜索漏续季时补查中文季数/裸数字，收录第一季即�
     regressionSearch = false;
     available = old;
   }
+});
+
+
+const novelSource = "9000000000000000001";
+const dramaSources = ["9000000000000000002", "9000000000000000003"];
+let novelFailure=false;
+const actualFetch=globalThis.fetch;
+function mockFanqie() {
+  globalThis.fetch=async (input,init)=>{
+    const url=new URL(String(input));
+    if(!["reading.snssdk.com","fanqienovel.com","api5-normal-sinfonlineb.fqnovel.com"].includes(url.hostname))return actualFetch(input,init);
+    if(novelFailure)return new Response("",{status:502});
+    const bid=url.searchParams.get("book_id");
+    if(url.pathname.includes("bookapi/detail")) {
+      const isNovel=bid===novelSource;
+      return Response.json({code:0,data:{book_id:bid,book_name:isNovel?"集成测试原作":"集成测试不同改编",genre:isNovel?"0":"203",related_bookids:JSON.stringify({"1967":isNovel?{"203":[dramaSources[0]]}:{"0":[novelSource]}})}});
+    }
+    if(url.pathname.includes("/page/")) return new Response('window.__INITIAL_STATE__='+JSON.stringify({page:{bookId:novelSource,bookName:"集成测试原作",author:"测试作者",abstract:"这是测试数据",chapterTotal:3,wordNumber:10000,creationStatus:1}})+';');
+    if(url.pathname.includes("directory/detail"))return Response.json({code:0,data:{volumeNameList:["测试第一卷"],chapterListWithVolume:[[1,2,3].map(n=>({itemId:`900000000000000001${n}`,title:`测试第${n}章`}))]}});
+    if(url.pathname.includes("video/timepoint"))return Response.json({code:0,data:{NovelToVideoMap:{one:[{series_id:dramaSources[1]}]}}});
+    throw new Error(`Unexpected fixture URL ${url.pathname}`);
+  };
+}
+let novelId:string;
+test("原作官方单向关系和章节映射全部导入，双向去重、循环终止且不误发通知",async()=>{
+  mockFanqie();const old=available;
+  available=dramaSources.map((series_id,i)=>({...fixture(1,`改编版本${i+1}`),series_id}));
+  try {
+    const before=await db.notification.count();
+    const [n,same]=await Promise.all([requestNovel(novelSource),requestNovel(novelSource)]);novelId=n.id;
+    assert.equal(n.id,same.id);
+    await Promise.all([processCatalogJobs(20),processCatalogJobs(20)]);
+    const result=await db.novel.findUniqueOrThrow({where:{id:novelId},include:{chapters:true,adaptations:{include:{season:true}}}});
+    assert.equal(result.title,"集成测试原作");assert.equal(result.chapters.length,3);
+    assert.equal(result.adaptations.length,2);assert.ok(result.adaptations.every(r=>r.season));
+    assert.notEqual(result.adaptations[0].season!.seriesId,result.adaptations[1].season!.seriesId);
+    assert.equal(await db.catalogJob.count({where:{status:"PENDING"}}),0);
+    assert.equal(await db.notification.count(),before);
+    assert.equal(await db.collection.count({where:{season:{sourceId:{in:dramaSources}}}}),0);
+    await processCatalogJobs(10);assert.equal(await db.adaptation.count({where:{novelId}}),2);
+  }finally{available=old;globalThis.fetch=actualFetch;}
+});
+test("手动否决在官方再次发现时保留，普通用户不能修改共享关系",async()=>{
+  const relation=await db.adaptation.findFirstOrThrow({where:{novelId}});
+  await assert.rejects(()=>execute("admin.novel.unlink",{id:relation.id},a),/管理员/);
+  await execute("admin.novel.unlink",{id:relation.id},admin);
+  await recordAdaptation(novelId,relation.sourceId,"official-detail",relation.seasonId!);
+  assert.equal((await db.adaptation.findUniqueOrThrow({where:{id:relation.id}})).rejected,true);
+  await execute("admin.novel.link",{seasonId:relation.seasonId,text:novelSource},admin);
+  assert.equal((await db.adaptation.findUniqueOrThrow({where:{id:relation.id}})).rejected,false);
+});
+test("小说整本评分、章节进度和隐私独立；越权字段不能修改他人的记录",async()=>{
+  const chapters=await db.novelChapter.findMany({where:{novelId},orderBy:{number:"asc"}});
+  await execute("novel.collection",{novelId,status:"ON_HOLD",rating:8,private:true,comment:"私密整本短评",userId:b.id},a);
+  await execute("novel.progress.until",{chapterId:chapters[1].id},a);
+  await execute("novel.chapter.comment",{chapterId:chapters[0].id,comment:"私密章节吐槽"},a);
+  await execute("novel.review",{novelId,title:"私密小说长评",body:"仅本人可见"},a);
+  assert.equal((await visibleNovelCollection(a.id,novelId,a.id))?.rating,8);
+  assert.equal((await visibleNovelCollection(a.id,novelId,a.id))?.status,"ON_HOLD");
+  assert.equal(await visibleNovelCollection(a.id,novelId,b.id),null);
+  assert.equal(await db.novelCollection.count({where:{userId:b.id,novelId}}),0);
+  assert.equal(await db.novelProgress.count({where:{userId:a.id,read:true,chapter:{novelId}}}),2);
+  assert.equal(await db.novelReview.count({where:{novelId,user:{novelCollections:{some:{novelId,private:false}}}}}),0);
+  await execute("novel.progress",{chapterId:chapters[0].id,read:false},a);
+  assert.equal((await db.novelProgress.findUniqueOrThrow({where:{userId_chapterId:{userId:a.id,chapterId:chapters[0].id}}})).comment,"私密章节吐槽");
+});
+test("目录改序和上游缺章保留章节 ID、已读和吐槽",async()=>{
+  mockFanqie();try{
+    const detail=await novelDetail(novelSource);
+    const old=await db.novelChapter.findFirstOrThrow({where:{novelId},orderBy:{number:"asc"}});
+    await saveNovel({...detail,chapters:detail.chapters.slice(0,2).reverse().map((c,i)=>({...c,number:i+1})),chapterCount:2});
+    assert.equal(await db.novelChapter.count({where:{novelId}}),3);
+    assert.equal((await db.novelProgress.findUniqueOrThrow({where:{userId_chapterId:{userId:a.id,chapterId:old.id}}})).comment,"私密章节吐槽");
+    await saveNovel(detail);
+  }finally{globalThis.fetch=actualFetch;}
+});
+test("上游失败持久化三次后停止、管理员恢复和租约过期恢复，旧数据不清空",async()=>{
+  mockFanqie();novelFailure=true;
+  try{
+    await requestNovel(novelSource);
+    for(let i=0;i<3;i++){
+      await db.catalogJob.updateMany({where:{status:"PENDING"},data:{availableAt:new Date(0)}});
+      await processCatalogJobs(20);
+    }
+    const failed=await db.catalogJob.findFirstOrThrow({where:{status:"FAILED",sourceId:novelSource,kind:"novel"}});
+    assert.equal(failed.attempts,3);
+    const n=await db.novel.findUniqueOrThrow({where:{id:novelId}});assert.ok(n.syncError);assert.equal(n.title,"集成测试原作");
+    assert.equal(await db.novelChapter.count({where:{novelId}}),3);
+    novelFailure=false;invalidateNovelCache(novelSource);
+    await execute("admin.novel.retry",{id:failed.id},admin);
+    await db.catalogJob.update({where:{id:failed.id},data:{status:"RUNNING:crashed-worker",lockedUntil:new Date(0)}});
+    await processCatalogJobs(20);
+    assert.equal((await db.catalogJob.findUniqueOrThrow({where:{id:failed.id}})).status,"DONE");
+    assert.equal((await db.novel.findUniqueOrThrow({where:{id:novelId}})).syncError,null);
+  }finally{novelFailure=false;globalThis.fetch=actualFetch;}
+});
+test("移除小说收藏会删除本人进度和长评，不删除条目或改编关系",async()=>{
+  await execute("novel.collection.remove",{novelId},a);
+  assert.equal(await db.novelProgress.count({where:{userId:a.id,chapter:{novelId}}}),0);
+  assert.equal(await db.novelReview.count({where:{userId:a.id,novelId}}),0);
+  assert.ok(await db.novel.findUnique({where:{id:novelId}}));
+  assert.equal(await db.adaptation.count({where:{novelId}}),2);
 });

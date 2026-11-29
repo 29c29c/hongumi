@@ -1,3 +1,4 @@
+import CatalogAdmin from "@/components/catalog-admin";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { currentUser } from "@/lib/auth";
@@ -35,6 +36,7 @@ export default async function Admin() {
       </div>
       <div className="two-columns">
         <main>
+          <CatalogAdmin/>
           <Section title={`待审核季度 · ${candidates.length}`}>
             {!candidates.length ? (
               <p className="muted">暂无待审核候选。</p>

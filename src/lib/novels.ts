@@ -1,0 +1,252 @@
+import { randomUUID } from "node:crypto";
+import { db, type Tx } from "./db";
+import {
+  appDetail,
+  mappedDramas,
+  novelDetail,
+  invalidateNovelCache,
+} from "./fanqie";
+import { fanqieId, officialRelations } from "./fanqie-rules";
+import { scheduleSlot } from "./rules";
+
+type Client = Pick<Tx, "catalogJob">;
+export async function enqueueCatalog(
+  client: Client,
+  kind: string,
+  sourceId: string,
+  novelId?: string,
+  cycle = "initial",
+) {
+  const key = `${kind}:${sourceId}:${novelId || ""}:${cycle}`;
+  // Empty-update Prisma upserts can use a read/create sequence. Use PostgreSQL
+  // ON CONFLICT DO NOTHING so concurrent discoveries never fail with P2002.
+  await client.catalogJob.createMany({
+    data: [{
+      kind,
+      sourceId,
+      novelId,
+      key,
+    }],
+    skipDuplicates: true,
+  });
+  return client.catalogJob.findUniqueOrThrow({where:{key}});
+}
+async function ensureNovel(sourceId:string) {
+  await db.novel.createMany({data:[{sourceId,title:"正在获取小说资料…"}],skipDuplicates:true});
+  return db.novel.findUniqueOrThrow({where:{sourceId}});
+}
+export async function requestNovel(sourceId: string) {
+  fanqieId.parse(sourceId);
+  invalidateNovelCache(sourceId);
+  const novel = await ensureNovel(sourceId);
+  const job = await enqueueCatalog(
+    db,
+    "novel",
+    sourceId,
+    novel.id,
+    `manual-${scheduleSlot()}`,
+  );
+  if (["DONE", "FAILED"].includes(job.status))
+    await db.catalogJob.updateMany({
+      where: { id: job.id, status: job.status },
+      data: {
+        status: "PENDING",
+        attempts: 0,
+        error: null,
+        availableAt: new Date(),
+      },
+    });
+  return novel;
+}
+export async function recordAdaptation(
+  novelId: string,
+  sourceId: string,
+  origin: string,
+  seasonId?: string,
+) {
+  fanqieId.parse(sourceId);
+  // Upsert never changes rejected: manual corrections survive subsequent official syncs.
+  const relation = await db.adaptation.upsert({
+    where: { novelId_sourceId: { novelId, sourceId } },
+    create: { novelId, sourceId, origin, seasonId },
+    update: { checkedAt: new Date(), ...(seasonId ? { seasonId } : {}) },
+  });
+  if (!relation.rejected && !relation.seasonId)
+    await enqueueCatalog(db, "drama", sourceId, novelId);
+  return relation;
+}
+export async function saveNovel(
+  detail: Awaited<ReturnType<typeof novelDetail>>,
+) {
+  const { chapters, related: _related, ...values } = detail;
+  return db.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`novel:${detail.sourceId}`}))::text`;
+      const novel = await tx.novel.upsert({
+        where: { sourceId: detail.sourceId },
+        create: { ...values, syncedAt: new Date() },
+        update: { ...values, syncedAt: new Date(), syncError: null },
+      });
+      for (const chapter of chapters)
+        await tx.novelChapter.upsert({
+          where: {
+            novelId_sourceId: { novelId: novel.id, sourceId: chapter.sourceId },
+          },
+          create: { ...chapter, novelId: novel.id },
+          update: chapter,
+        });
+      return novel;
+    },
+    { timeout: 30000 },
+  );
+}
+async function runJob(job: {
+  kind: string;
+  sourceId: string;
+  novelId: string | null;
+}) {
+  if (job.kind === "novel") {
+    const detail = await novelDetail(job.sourceId);
+    const novel = await saveNovel(detail);
+    for (const id of detail.related)
+      await recordAdaptation(novel.id, id, "official-detail");
+    await enqueueCatalog(
+      db,
+      "mapping",
+      novel.sourceId,
+      novel.id,
+      `sync-${scheduleSlot()}`,
+    );
+    return;
+  }
+  if (job.kind === "mapping") {
+    if (!job.novelId) throw new Error("缺少小说任务归属");
+    for (const id of await mappedDramas(job.sourceId))
+      await recordAdaptation(job.novelId, id, "official-mapping");
+    return;
+  }
+  if (job.kind === "original") {
+    const detail = await appDetail(job.sourceId);
+    if (!["203", "205"].includes(String(detail.genre)))
+      throw new Error("该红果 ID 未对应到番茄短剧，需人工核对");
+    const season = await db.season.findUniqueOrThrow({
+      where: { sourceId: job.sourceId },
+    });
+    for (const sourceId of officialRelations(detail.related_bookids, ["0"])) {
+      const novel = await ensureNovel(sourceId);
+      await recordAdaptation(
+        novel.id,
+        job.sourceId,
+        "official-detail",
+        season.id,
+      );
+      await enqueueCatalog(db, "novel", sourceId, novel.id);
+    }
+    return;
+  }
+  if (job.kind === "drama") {
+    if (!job.novelId) throw new Error("缺少小说任务归属");
+    const relation = await db.adaptation.findUniqueOrThrow({
+      where: {
+        novelId_sourceId: { novelId: job.novelId, sourceId: job.sourceId },
+      },
+    });
+    if (relation.rejected) return;
+    const detail = await appDetail(job.sourceId);
+    if (!["203", "205"].includes(String(detail.genre)))
+      throw new Error("关联 ID 不是可收录短剧");
+    const { importSeason } = await import("./catalog");
+    // Metadata import deliberately does not notify or group adaptations into seasons.
+    const season = await importSeason(job.sourceId, undefined, {
+      discover: false,
+    });
+    await recordAdaptation(
+      job.novelId,
+      job.sourceId,
+      relation.origin,
+      season.id,
+    );
+    return;
+  }
+  throw new Error("未知目录任务类型");
+}
+export async function processCatalogJobs(limit = 3) {
+  // Lease and completion token prevent overlapping workers from completing each other's job.
+  for (let i = 0; i < limit; i++) {
+    const token = randomUUID();
+    const claimed = await db.$transaction(async (tx) => {
+      const rows = await tx.$queryRaw<
+        { id: string }[]
+      >`SELECT id FROM "CatalogJob" WHERE
+        (status = 'PENDING' AND "availableAt" <= NOW()) OR (status LIKE 'RUNNING:%' AND "lockedUntil" < NOW())
+        ORDER BY "createdAt" LIMIT 1 FOR UPDATE SKIP LOCKED`;
+      if (!rows[0]) return null;
+      return tx.catalogJob.update({
+        where: { id: rows[0].id },
+        data: {
+          status: `RUNNING:${token}`,
+          lockedUntil: new Date(Date.now() + 180000),
+          attempts: { increment: 1 },
+        },
+      });
+    });
+    if (!claimed) break;
+    try {
+      await runJob(claimed);
+      await db.catalogJob.updateMany({
+        where: { id: claimed.id, status: `RUNNING:${token}` },
+        data: { status: "DONE", lockedUntil: null, error: null },
+      });
+    } catch (e) {
+      const error = e instanceof Error ? e.message : "同步失败";
+      await db.catalogJob.updateMany({
+        where: { id: claimed.id, status: `RUNNING:${token}` },
+        data: {
+          status: claimed.attempts >= 3 ? "FAILED" : "PENDING",
+          lockedUntil: null,
+          error,
+          availableAt: new Date(Date.now() + 300000),
+        },
+      });
+      if (claimed.kind === "novel")
+        await db.novel.updateMany({
+          where: { sourceId: claimed.sourceId },
+          data: { syncError: error },
+        });
+    }
+  }
+}
+export async function scheduleCatalog() {
+  const cycle = `scheduled-${scheduleSlot()}`;
+  // One-time backfill is naturally idempotent and never scans the upstream catalogue.
+  const seasons = await db.season.findMany({ select: { sourceId: true } });
+  for (const s of seasons)
+    if (fanqieId.safeParse(s.sourceId).success)
+      await enqueueCatalog(db, "original", s.sourceId);
+  const novels = await db.novel.findMany({
+    select: { id: true, sourceId: true },
+  });
+  for (const n of novels)
+    await enqueueCatalog(db, "novel", n.sourceId, n.id, cycle);
+}
+export async function novelJobState(novelId: string) {
+  const novel = await db.novel.findUniqueOrThrow({ where: { id: novelId } });
+  return db.catalogJob.groupBy({
+    by: ["status"],
+    where: { OR: [{ novelId }, { sourceId: novel.sourceId }] },
+    _count: { _all: true },
+  });
+}
+export async function visibleNovelCollection(
+  userId: string,
+  novelId: string,
+  viewerId?: string,
+) {
+  return db.novelCollection.findFirst({
+    where: {
+      userId,
+      novelId,
+      ...(viewerId === userId ? {} : { private: false }),
+    },
+  });
+}

@@ -1,3 +1,4 @@
+import OriginalRelations from "./original-relations";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { currentUser } from "@/lib/auth";
@@ -143,6 +144,7 @@ export default async function Subject({
           ) : null}
         </aside>
         <main className="subject-main">
+          {tab === "overview" || tab === "relations" ? <OriginalRelations seasonIds={[id]} editable/> : null}
           {tab === "overview" ? (
             <>
               <Section

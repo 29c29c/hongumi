@@ -1,3 +1,4 @@
+import NovelSearch from "@/components/novel-search";
 import Link from "next/link";
 import { db } from "@/lib/db";
 import { currentUser, rateLimit } from "@/lib/auth";
@@ -7,11 +8,12 @@ import { Cover, Empty, Section } from "@/components/ui";
 export default async function Search({
   searchParams,
 }: {
-  searchParams: Promise<{ q?: string; offset?: string }>;
+  searchParams: Promise<{ q?: string; offset?: string; type?: string }>;
 }) {
-  const { q: raw, offset: rawOffset } = await searchParams;
+  const { q: raw, offset: rawOffset, type } = await searchParams;
   const q = (raw || "").trim().slice(0, 120),
     offset = Math.max(0, Math.min(10000, Number(rawOffset) || 0));
+  if (type === "novel") return <NovelSearch q={q} offset={offset}/>;
   const user = await currentUser();
   let result: Awaited<ReturnType<typeof searchSource>> | null = null,
     error = "";
@@ -39,6 +41,7 @@ export default async function Search({
       <div className="page-heading">
         <h1>发现短剧</h1>
       </div>
+      <nav className="tabs"><Link className="active" href="/search">短剧</Link><Link href="/search?type=novel">小说</Link></nav>
       <form className="search-bar" action="/search">
         <input
           aria-label="搜索短剧"

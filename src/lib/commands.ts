@@ -1,3 +1,4 @@
+import { executeNovel } from "./novel-commands";
 import { z } from "zod";
 import type { User } from "@prisma/client";
 import { db } from "./db";
@@ -143,6 +144,7 @@ export async function execute(
     return { logout: true, redirect: "/account" };
   }
   await rateLimit(`write:${user.id}`, 180, 60);
+  if (command.startsWith("novel.") || command.startsWith("admin.novel.")) return executeNovel(command, data, user);
   if (command.startsWith("admin.")) {
     if (user.role !== "ADMIN") throw new Error("需要管理员权限");
     if (command === "admin.invite") {

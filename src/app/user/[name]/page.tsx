@@ -1,3 +1,4 @@
+import NovelProfile from "@/components/novel-profile";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import type { Metadata } from "next";
@@ -16,7 +17,7 @@ import { CollectionEditor, Cover, Empty, Time } from "@/components/ui";
 
 type Props = {
   params: Promise<{ name: string }>;
-  searchParams: Promise<{ status?: string; sort?: string; page?: string }>;
+  searchParams: Promise<{ status?: string; sort?: string; page?: string; type?: string }>;
 };
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   return { title: `${profileName((await params).name)} 的收藏` };
@@ -64,6 +65,7 @@ export default async function UserPage({ params, searchParams }: Props) {
     select: { id: true, username: true, createdAt: true },
   });
   if (!owner) notFound();
+  if (input.type === "novel") return <NovelProfile owner={owner} viewerId={viewer?.id} input={input}/>;
   const isOwner = viewer?.id === owner.id;
   const options = profileOptions(input);
   const profile = await getProfileCollections(owner.id, viewer?.id, options);
@@ -104,6 +106,7 @@ export default async function UserPage({ params, searchParams }: Props) {
           </Link>
         ) : null}
       </header>
+      <nav className="tabs"><Link className="active" href={root}>短剧收藏</Link><Link href={`${root}?type=novel`}>小说收藏</Link></nav>
       <div className="profile-heading">
         <h2>短剧收藏</h2>
         <span>

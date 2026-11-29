@@ -1,9 +1,11 @@
+import { scheduleCatalog } from "./novels";
 import { db } from "./db";
 import { discoverSeries } from "./catalog";
 import { deliverMail } from "./mail";
 import { scheduleSlot } from "./rules";
 export async function tick() {
   await deliverMail();
+  await scheduleCatalog();
   await db.$transaction(
     async (tx) => {
       const locks = await tx.$queryRaw<

@@ -30,6 +30,7 @@ export default async function Layout({
             <nav aria-label="主导航">
               <Link href="/">追剧</Link>
               <Link href="/search">发现短剧</Link>
+              <Link href="/search?type=novel">小说</Link>
               <Link
                 href={
                   user
@@ -64,7 +65,7 @@ export default async function Layout({
           <strong>Hongumi</strong>
           <span>记录每一个故事。</span>
           <Link href="/search">搜索短剧</Link>
-          <span>元数据来源：红果短剧 · 非官方个人追剧工具</span>
+          <span>元数据来源：红果短剧 / 番茄小说 · 非官方个人记录工具</span>
         </footer>
       </body>
     </html>

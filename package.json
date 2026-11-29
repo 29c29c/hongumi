@@ -15,7 +15,8 @@
     "typecheck": "tsc --noEmit",
     "test:integration": "node scripts/test-integration.mjs",
     "local:infra": "node scripts/local-infra.mjs",
-    "source:dev": "node scripts/source-dev.mjs"
+    "source:dev": "node scripts/source-dev.mjs",
+    "probe:fanqie": "tsx scripts/probe-fanqie.ts"
   },
   "dependencies": {
     "@prisma/client": "7.10.1",

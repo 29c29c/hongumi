@@ -1,3 +1,4 @@
+import OriginalRelations from "@/components/original-relations";
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { db } from "@/lib/db";
@@ -36,6 +37,7 @@ export default async function SeriesPage({
       </div>
       <div className="two-columns">
         <main>
+          <OriginalRelations seasonIds={series.seasons.map(s=>s.id)}/>
           <Section title="季度条目">
             {series.seasons.map((s) => (
               <SeasonRow season={s} key={s.id} meta={<p>第 {s.number} 季</p>} />

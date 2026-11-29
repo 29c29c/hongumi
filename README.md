@@ -142,3 +142,36 @@ npm run probe                # 真实搜索、两季完整分集、候选发现�
 - `upstream`：固定数据源 Docker 构建、来源记录与 MIT 许可。
 
 技术栈：Next.js 16、React 19、TypeScript、PostgreSQL、Prisma 7、独立 Node.js worker。界面参考 Bangumi 的条目、收藏盒和点格子布局，使用自己的标识，与 Bangumi 或红果官方无关联。
+
+
+## 原作小说与改编剧
+
+新增番茄小说独立条目：在「小说」中按书名搜索，或导入 `https://fanqienovel.com/page/{作品ID}`／纯作品 ID。App 短链请先打开后复制官网作品链接。导入先创建条目和后台任务；刷新页面可查看待处理、完成及失败数量。
+
+- 小说支持想读／在读／读过／搁置／抛弃、1–10 分评分、短评、长评、逐章已读／撤销、批量读到这里及章节吐槽。目录按原作分卷，每页最多 100 章；分卷不单独收藏或评分。
+- 小说与短剧双向展示关联。优先读取官方 `related_bookids`，再补查 `video/timepoint` 中真实的小说章节—剧集映射；不按剧名猜原作。真人短剧和漫剧进入收录，听书等其他媒介被过滤。
+- 同一原作的**全部已发现官方关联短剧及分集**都会排队导入，但不加入个人收藏。不同改编不会因同源原作自动合并成续季。批量导入不执行系列发现或发送通知，既有系列续季检查仍按原规则运行。
+- 已有短剧在 worker 启动后做一次幂等原作补查；每 6 小时同步已收录小说的资料、目录和改编关系。不扫描全平台。空映射不等于没有改编，官方关系可能缺失或不完整。
+- 管理员可在短剧条目补充小说 ID／官网链接，或在小说页移除错误关联。手动否决会阻止后续自动恢复；重新手动确认可恢复。
+- 私密收藏的进度、章节吐槽、短评和长评均只对本人可见，私密评分不参与公开均分。阅读进度、状态与评分互不推算。
+- 原始 19 位 ID 无损解析，章节按源 ID 更新；同步不会因目录改序、缺章或请求失败删除个人记录。
+
+必须保持 `npm run worker` 运行（Compose 已配置）。目录任务独立于邮件循环消费；每 5 秒最多领取 2 项，单进程串行请求、最小间隔 500ms，已有响应缓存 5 分钟；失败间隔 5 分钟、最多 3 次，管理页可重试。任务使用数据库租约，worker 重启后自动恢复过期任务。
+
+番茄默认使用公开匿名设备参数，不需要登录个人账号。可用 `FANQIE_DEVICE_ID` 和 `FANQIE_INSTALL_ID` 配置配套匿名参数；不得填入个人 Cookie。来源、版本和许可见 [upstream/FANQIE-NOTICES.md](upstream/FANQIE-NOTICES.md)。
+
+新增 JSON 接口（写操作沿用同源、登录及限流规则）：
+
+| 方法 | 路径 | 内容 |
+|---|---|---|
+| GET | `/api/novels/search?q=&offset=` | 仅小说搜索 |
+| GET | `/api/novels/{id}?page=` | 资料、每页 100 章及改编关系 |
+| GET | `/api/novels/{id}/sync` | 后台任务数量与状态 |
+| GET | `/api/novels/{id}/collection` | 本人的收藏与章节进度 |
+| POST | `/api/novel/import`、`/api/novel/sync` | `text`（官网链接/ID）或 `novelId` |
+| POST | `/api/novel/collection`、`/api/novel/collection/remove` | 整本收藏编辑或删除 |
+| POST | `/api/novel/progress`、`/api/novel/progress/until`、`/api/novel/chapter/comment` | `chapterId`、`read` 或 `comment` |
+| POST | `/api/novel/review`、`/api/novel/review/remove` | `novelId`、`title`、`body` |
+| POST | `/api/admin/novel/link`、`/api/admin/novel/unlink`、`/api/admin/novel/retry` | 管理员补关联、拒绝关联及任务重试 |
+
+真实接口复测：`npm run probe:fanqie`（只读、不修改数据库）；新增迁移仍使用 `npm run db:migrate`，不要使用重置数据库的命令。

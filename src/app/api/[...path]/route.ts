@@ -1,3 +1,5 @@
+import { searchNovels } from "@/lib/fanqie";
+import { novelJobState, visibleNovelCollection } from "@/lib/novels";
 import { NextRequest, NextResponse } from "next/server";
 import { revalidatePath } from "next/cache";
 import { db } from "@/lib/db";
@@ -77,6 +79,29 @@ export async function GET(
     if (path[0] === "health") {
       await db.$queryRaw`SELECT 1`;
       return json({ ok: true });
+    }
+    if (path[0] === "novels") {
+      if (path[1] === "search") {
+        const q=req.nextUrl.searchParams.get("q")?.trim().slice(0,120);
+        if(!q)throw new Error("需要关键词");
+        await rateLimit(`fanqie-search:${user?.id||"public"}`,60,60);
+        return json(await searchNovels(q,Math.max(0,Math.min(10000,Number(req.nextUrl.searchParams.get("offset"))||0))));
+      }
+      if(path[1]) {
+        const novel=await db.novel.findUnique({where:{id:path[1]}});
+        if(!novel)return json({error:"未找到"},{status:404});
+        if(path[2]==="sync")return json((await novelJobState(novel.id)).map(j=>({status:j.status.startsWith("RUNNING:")?"RUNNING":j.status,count:j._count._all})));
+        if(path[2]==="collection") {
+          if(!user)return json({error:"请先登录"},{status:401});
+          const collection=await visibleNovelCollection(user.id,novel.id,user.id);
+          const progress=await db.novelProgress.findMany({where:{userId:user.id,chapter:{novelId:novel.id}},select:{chapterId:true,read:true,comment:true}});
+          return json({collection,progress});
+        }
+        const page=Math.max(1,Math.min(10000,Number(req.nextUrl.searchParams.get("page"))||1));
+        const chapters=await db.novelChapter.findMany({where:{novelId:novel.id},orderBy:[{number:"asc"},{id:"asc"}],take:100,skip:(Math.floor(page)-1)*100});
+        const relations=await db.adaptation.findMany({where:{novelId:novel.id,rejected:false},include:{season:true}});
+        return json({novel,chapters,relations,page});
+      }
     }
     if (path[0] === "search") {
       const q = req.nextUrl.searchParams.get("q")?.trim().slice(0, 120);

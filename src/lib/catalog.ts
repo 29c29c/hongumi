@@ -1,3 +1,5 @@
+import { enqueueCatalog } from "./novels";
+import { fanqieId } from "./fanqie-rules";
 import type { Prisma } from "@prisma/client";
 import { db } from "./db";
 import type { Tx } from "./db";
@@ -70,6 +72,7 @@ export async function saveDetail(
       update: ep,
     });
   }
+  if (fanqieId.safeParse(detail.sourceId).success) await enqueueCatalog(tx, "original", detail.sourceId);
   return tx.season.update({
     where: { id: season.id },
     data: {
@@ -90,7 +93,7 @@ export async function saveDetail(
     },
   });
 }
-export async function importSeason(sourceId: string, query?: string) {
+export async function importSeason(sourceId: string, query?: string, options: { discover?: boolean } = {}) {
   try {
     const detail = await detailSource(sourceId);
     const search = await searchSourcePage(query || detail.title);
@@ -110,10 +113,9 @@ export async function importSeason(sourceId: string, query?: string) {
     });
     // Discovery is part of importing, not contingent on a subscription. A source
     // failure must not roll back the imported entry or existing personal records.
-    try {
-      await discoverSeries(season.seriesId);
-    } catch {
-      /* persisted on Series.syncError */
+    if (options.discover !== false) {
+      try { await discoverSeries(season.seriesId); }
+      catch { /* persisted on Series.syncError */ }
     }
     return season;
   } catch (e) {
