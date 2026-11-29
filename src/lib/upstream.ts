@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { searchQueries, titleRelevance } from "./search-plan";
 import {
   parseSeason,
   normalize,
@@ -144,15 +145,10 @@ export async function resolveShare(text: string) {
   const data = await request("/share/resolve", { text });
   return sourceId.parse(data.series_id);
 }
-function chineseSeason(n: number) {
-  const digits = "零一二三四五六七八九";
-  return n < 10
-    ? digits[n]
-    : `${n >= 20 ? digits[Math.floor(n / 10)] : ""}十${n % 10 ? digits[n % 10] : ""}`;
-}
 export async function seasonCandidates(
   item: SourceSeason,
   knownNumbers: number[] = [],
+  searchPage = searchSourcePage,
 ) {
   const parsed = parseSeason(item.title);
   const base = relationBase(item.title)
@@ -160,26 +156,28 @@ export async function seasonCandidates(
     .replace(/[\p{P}\p{S}]/gu, "")
     .trim();
   const next = Math.min(99, Math.max(1, ...knownNumbers, parsed.number) + 1);
-  const [related, ...pages] = await Promise.all([
+  const [related, results] = await Promise.all([
     request("/seasons", {
       series_id: item.sourceId,
       title: item.title,
       any: "1",
-    }),
+    }).catch(() => ({ seasons: [] })),
     // The upstream treats 第二季, 第2季, and a bare 2 differently. Keep all variants.
-    ...[
-      base,
-      `${base}${next}`,
-      `${base}第${chineseSeason(next)}季`,
-      `${base}第${next}季`,
-      `${base}第${chineseSeason(next)}部`,
-      ...(base.includes(":")
-        ? [base.split(":")[0], base.slice(base.indexOf(":") + 1)]
-        : []),
-    ].map((q) => searchSourcePage(q)),
+    (async () => {
+      const queries = [base, ...searchQueries(item.title, knownNumbers)].filter((q, i, all) => all.indexOf(q) === i);
+      const results = [];
+      for (let i = 0; i < queries.length; i += 4)
+        results.push(...await Promise.allSettled(queries.slice(i, i + 4).map((q) => searchPage(q))));
+      return results;
+    })(),
   ]);
   if (!Array.isArray(related.seasons))
     throw new Error("红果关联季度响应格式异常");
+  const pages = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+  if (!pages.length && !related.seasons.length) {
+    const failure = results.find((result) => result.status === "rejected");
+    throw failure?.status === "rejected" ? failure.reason : new Error("季度搜索无可用响应");
+  }
   const map = new Map<string, SourceSeason>();
   const normalizedBase = normalize(base);
   const include = (x: SourceSeason) => {
@@ -199,15 +197,15 @@ export async function seasonCandidates(
     ...[...map.values()].map((x) => parseSeason(x.title).number),
   );
   if (largest >= next && largest < 99) {
-    const further = await searchSourcePage(`${base}${largest + 1}`);
+    const further = await searchPage(`${base}${largest + 1}`);
     further.items.forEach(include);
   }
-  let page = pages[0];
-  for (let n = 0; page.hasMore && n < 2; n++) {
+  let page = results[0]?.status === "fulfilled" ? results[0].value : undefined;
+  for (let n = 0; page?.hasMore && n < 2; n++) {
     const previousOffset = page.nextOffset;
     if (previousOffset <= 0) throw new Error("季度搜索分页游标异常");
     const size = map.size;
-    page = await searchSourcePage(base, previousOffset);
+    page = await searchPage(base, previousOffset);
     if (page.hasMore && page.nextOffset <= previousOffset)
       throw new Error("季度搜索分页游标没有前进");
     page.items.forEach(include);
@@ -224,37 +222,52 @@ export async function seasonCandidates(
   return candidates;
 }
 export async function searchSource(q: string, offset = 0) {
-  const page = await searchSourcePage(q, offset);
-  if (offset !== 0) return { ...page, warning: "" };
-  const queryBase = normalize(relationBase(q));
-  const anchor = page.items.find(
-    (x) => normalize(relationBase(x.title)) === queryBase,
-  );
-  if (!anchor) return { ...page, warning: "" };
-  try {
-    const candidates = await seasonCandidates(anchor);
-    const items = new Map(page.items.map((x) => [x.sourceId, x]));
-    candidates.forEach((x) => items.set(x.sourceId, x));
-    const exact = (x: SourceSeason) =>
-      normalize(relationBase(x.title)) ===
-      normalize(relationBase(anchor.title));
-    return {
-      ...page,
-      items: [...items.values()].sort(
-        (a, b) =>
-          Number(exact(b)) - Number(exact(a)) ||
-          (exact(a) && exact(b)
-            ? parseSeason(a.title).number - parseSeason(b.title).number
-            : 0),
-      ),
-      warning: "",
-    };
-  } catch (e) {
-    return {
-      ...page,
-      warning: `搜索结果已返回，但补查其他季度失败：${e instanceof Error ? e.message : "请求失败"}`,
-    };
+  if (offset !== 0) return { ...await searchSourcePage(q, offset), warning: "" };
+  // Request-local memoization: variants shared by recovery and season discovery
+  // use the same upstream page without caching incomplete searches across users.
+  const pending = new Map<string, ReturnType<typeof searchSourcePage>>();
+  const searchPage = (query: string, skip = 0) => {
+    const key = JSON.stringify([query, skip]);
+    if (!pending.has(key)) pending.set(key, searchSourcePage(query, skip));
+    return pending.get(key)!;
+  };
+  const page = await searchPage(q);
+  const items = new Map(page.items.map((x) => [x.sourceId, x]));
+  const errors: string[] = [];
+  // Recover even when there is no exact anchor, or the base query only found a sequel.
+  const family = page.items.filter((x) => titleRelevance(q, x.title) === 2);
+  const numbers = new Set(family.map((x) => parseSeason(x.title).number));
+  const largest = Math.max(1, ...numbers);
+  const complete = family.length > 1 && Array.from({ length: largest }, (_, i) => i + 1).every((n) => numbers.has(n));
+  // A populated series card needs only one look-ahead. Reserve the broader
+  // recovery plan for missing first/earlier seasons and searches with no anchor.
+  const queries = complete
+    ? [`${relationBase(q)}${Math.min(99, largest + 1)}`]
+    : searchQueries(q);
+  for (let i = 0; i < queries.length; i += 4) {
+    const results = await Promise.allSettled(queries.slice(i, i + 4).map((query) => searchPage(query)));
+    for (const result of results) {
+      if (result.status === "fulfilled") {
+        for (const item of result.value.items)
+          if (titleRelevance(q, item.title)) items.set(item.sourceId, item);
+      } else errors.push(String(result.reason));
+    }
   }
+  const anchor = [...items.values()].find((x) => titleRelevance(q, x.title));
+  if (anchor && !complete) {
+    try {
+      for (const item of await seasonCandidates(anchor, [], searchPage))
+        if (titleRelevance(q, item.title)) items.set(item.sourceId, item);
+    } catch (e) { errors.push(e instanceof Error ? e.message : "请求失败"); }
+  }
+  return {
+    ...page,
+    items: [...items.values()].sort((a, b) =>
+      titleRelevance(q, b.title) - titleRelevance(q, a.title) ||
+      (titleRelevance(q, a.title) && titleRelevance(q, b.title)
+        ? (a.identity?.index || parseSeason(a.title).number) - (b.identity?.index || parseSeason(b.title).number) : 0)),
+    warning: errors.length ? `搜索结果已返回，部分补查失败：${errors[0]}` : "",
+  };
 }
 
 const identityCache = new Map<

@@ -2,6 +2,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const root = process.argv[2] || process.cwd();
+fs.copyFileSync(path.join(__dirname, "metadata-search.cjs"), path.join(root, "server/src/service/hongumi-search.cjs"));
 function patch(file, marker, transform) {
   const p = path.join(root, file),
     old = fs.readFileSync(p, "utf8");
@@ -46,4 +47,41 @@ patch("server/src/server.js", "hongumi-season-identity", (s) =>
     }
     if (method === 'GET' && pathname === '/seasons') {`,
   ),
+);
+patch("server/src/service/client.js", "hongumi-search-cards", (s) => {
+  // Versioned cache keys discard results cached before nested cards were read.
+  const next = s.replace("const SeasonUtil = require('../util/season');",
+    "const SeasonUtil = require('../util/season');\nconst HongumiSearch = require('./hongumi-search.cjs'); // hongumi-search-cards")
+    .replace("Safeguards.cacheKey('searchp',", "Safeguards.cacheKey('hongumi-searchp-v2',")
+    .replace("Safeguards.cacheKey('searchacc',", "Safeguards.cacheKey('hongumi-searchacc-v2',")
+    .replace("const item = parseSearchCell(cell);\n      if (item === null) continue;",
+      "for (const item of HongumiSearch.searchItems(cell, parseSearchCell)) {")
+    .replace("results.push(item);\n    }\n    // 游标", "results.push(item);\n      }\n    }\n    // 游标");
+  if (!next.includes("HongumiSearch.searchItems(cell, parseSearchCell)")) throw new Error("Unsupported upstream search loop");
+  return next;
+});
+patch("server/src/service/share-link.js", "hongumi-share-season", (s) => {
+  const start = s.indexOf("      if (detailTitle !== '' && info.title !== '' && !sameTitle(detailTitle, info.title)) {");
+  const end = s.indexOf("\n    } catch (e) {", start);
+  if (start < 0 || end < 0) throw new Error("Unsupported upstream share verification");
+  const next = s.slice(0, start) + `      // hongumi-share-season: a valid drama ID must never be replaced by a title search.
+      if (meta && String(meta.series_id) === seriesId && episodes.length > 0) {
+        verified = true;
+        if (detailTitle) info.title = detailTitle;
+      }` + s.slice(end);
+  return next
+    .replace("  const idFromLink = info.seriesId;", `  const originalInfo = parseLanding(parsed.url, '', parsed.titleHint);
+  if (originalInfo.seriesId) {
+    info.seriesId = originalInfo.seriesId;
+    info.seriesIdFrom = originalInfo.seriesIdFrom;
+  }
+  const idFromLink = info.seriesId;`)
+    .replace("Safeguards.cacheKey('sharelink',", "Safeguards.cacheKey('hongumi-sharelink-v2',")
+    .replace("const score = titleScore(info.title, row.title);",
+      "const score = require('./hongumi-search.cjs').sameSeasonTitle(info.title, row.title, require('../util/season').parseSeason, normalizeTitle) ? 100 : 0;");
+});
+patch("server/src/service/share-link.js", "hongumi-share-video-series-id", (s) =>
+  s.replace("  for (const k of ['series_id', 'book_id']) {",
+    "  // hongumi-share-video-series-id: current App share pages use this explicit drama ID.\n  for (const k of ['series_id', 'video_series_id', 'book_id']) {")
+    .replace("Safeguards.cacheKey('hongumi-sharelink-v2',", "Safeguards.cacheKey('hongumi-sharelink-v3',"),
 );
