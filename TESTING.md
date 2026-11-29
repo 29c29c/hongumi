@@ -1,5 +1,25 @@
 # 验证记录
 
+## 个人主页与管理增量（2026-11-29）
+
+最终检查：`npm run test` 10/10、`npm run test:integration` 27/27、`npm run typecheck`、`npm run build`、`git diff --check` 均通过。
+
+新增集成覆盖：个人说明只修改本人；时间胶囊活动类型、公开/私密快照、收藏转私密、越权删除、分页；小说批量进度去重、删除章节吐槽后的动态清理；旧密码与确认密码检查、修改后全部会话及重设令牌失效；管理员删除单季/整系列/小说的跨账号级联清理、关联邮件任务清理、保留其他条目、自动重新收录屏蔽及解除屏蔽。
+
+浏览器使用已有 Playwright Chromium（Browser plugin not available），测试地址 `http://localhost:3001`，连接独立 `hongumi_test`；1280×900、390×844 均通过：
+
+- 主页顶部编辑多行个人说明，保存并刷新持久化；脚本标签只作为文字显示。
+- 主页显示最近动态；时间胶囊发布公开/私密吐槽、刷新保留、收藏/进度/日志切换。匿名响应不包含私密内容。
+- 修改密码跳转到带成功提示的登录页，新密码登录成功，另一浏览器的旧会话返回 401。修复了设置页刷新抢先跳转导致成功提示丢失的问题。
+- 后台搜索条目、编辑简介并刷新；错误名称拒绝删除、取消确认保留条目、确认后删除条目及两个测试用户的收藏和订阅。
+- 页面身份、非空内容、无框架错误覆盖层、无页面脚本或控制台错误、手机无横向溢出均通过。
+
+查看桌面、手机截图，个人说明、时间胶囊沿用已有 BGM 式紧凑排版；手机编辑框、发布框和删除确认区没有裁切或遮挡。
+
+截图在仓库外：`/Users/29c/.codex/visualizations/2026/11/28/01a222bf-4733-7590-a403-2974e569f540/`，文件为 `hongumi-profile-bio-desktop.png`、`hongumi-timeline-mobile.png`、`hongumi-profile-bio-mobile-editor.png`、`hongumi-admin-catalog-desktop.png`、`hongumi-admin-catalog-mobile.png`。
+
+本机主库已应用 `20261129000300_profile_timeline_admin` 结构迁移，不向主库加入测试收藏、动态、评分或订阅。未部署远程服务器；本次未重测 Docker 镜像和其他浏览器。
+
 验证日期：2026-11-29（Asia/Shanghai）。测试在本机完成；GitHub Actions 尚未运行，网站未上传或部署。
 
 ## 结果

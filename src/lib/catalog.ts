@@ -1,3 +1,4 @@
+import { assertNotBlocked } from "./catalog-management";
 import { enqueueCatalog } from "./novels";
 import { fanqieId } from "./fanqie-rules";
 import type { Prisma } from "@prisma/client";
@@ -21,6 +22,7 @@ export async function saveDetail(
   seriesId?: string,
 ) {
   await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`source:${detail.sourceId}`}))::text`;
+  await assertNotBlocked(tx, "season", detail.sourceId);
   const previous = await tx.season.findUnique({
     where: { sourceId: detail.sourceId },
   });
@@ -106,6 +108,7 @@ export async function importSeason(
   options: { discover?: boolean } = {},
 ) {
   try {
+    await assertNotBlocked(db, "season", sourceId);
     const detail = await detailSource(sourceId);
     const search = await searchSourcePage(query || detail.title);
     let list = search.items.find((s) => s.sourceId === sourceId);
@@ -200,6 +203,12 @@ export async function discoverSeries(seriesId: string) {
     // Fetch full detail before entering the transaction; do not announce incomplete entries.
     const details = new Map<string, SourceDetail>();
     for (const c of candidates) {
+      if (
+        await db.catalogBlock.findUnique({
+          where: { kind_sourceId: { kind: "season", sourceId: c.sourceId } },
+        })
+      )
+        continue;
       const match = matchRelation(
         identity,
         c.identity,
@@ -243,6 +252,14 @@ export async function discoverSeries(seriesId: string) {
         }
         const seasons = await tx.season.findMany({ where: { seriesId } });
         for (const c of candidates) {
+          if (
+            await tx.catalogBlock.findUnique({
+              where: {
+                kind_sourceId: { kind: "season", sourceId: c.sourceId },
+              },
+            })
+          )
+            continue;
           if (seasons.some((s) => s.sourceId === c.sourceId)) continue;
           const known = await tx.seasonCandidate.findUnique({
             where: { seriesId_sourceId: { seriesId, sourceId: c.sourceId } },

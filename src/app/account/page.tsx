@@ -3,9 +3,13 @@ import { Form, Hidden } from "@/components/form";
 export default async function Account({
   searchParams,
 }: {
-  searchParams: Promise<{ mode?: string; token?: string }>;
+  searchParams: Promise<{ mode?: string; token?: string; password?: string }>;
 }) {
-  const { mode = "login", token = "" } = await searchParams;
+  const {
+    mode = "login",
+    token = "",
+    password: passwordState,
+  } = await searchParams;
   const titles: Record<string, string> = {
     login: "登录",
     register: "邀请注册",
@@ -36,6 +40,11 @@ export default async function Account({
       </div>
       <section className="auth-panel">
         <h2>{titles[selected]}</h2>
+        {passwordState === "changed" ? (
+          <p role="status" className="success">
+            密码已修改，请使用新密码重新登录。
+          </p>
+        ) : null}
         <p className="muted">
           {selected === "register"
             ? "需要有效邀请码，邮箱验证后即可加入。"

@@ -1,3 +1,4 @@
+import { recordActivity } from "./timeline";
 import { z } from "zod";
 import type { User } from "@prisma/client";
 import { db } from "./db";
@@ -116,10 +117,40 @@ export async function executeNovel(
         .max(2000)
         .parse(data.comment || ""),
     };
-    await db.novelCollection.upsert({
-      where: { userId_novelId: { userId: user.id, novelId } },
-      create: { userId: user.id, novelId, ...values },
-      update: values,
+    await db.$transaction(async (tx) => {
+      const old = await tx.novelCollection.findUnique({
+        where: { userId_novelId: { userId: user.id, novelId } },
+      });
+      await tx.novelCollection.upsert({
+        where: { userId_novelId: { userId: user.id, novelId } },
+        create: { userId: user.id, novelId, ...values },
+        update: values,
+      });
+      if (
+        !old ||
+        old.status !== values.status ||
+        old.rating !== values.rating ||
+        old.comment !== values.comment
+      )
+        await recordActivity(tx, {
+          userId: user.id,
+          novelId,
+          kind: "COLLECTION",
+          label: {
+            WISH: "想读",
+            DOING: "在读",
+            DONE: "读过",
+            ON_HOLD: "搁置了",
+            DROPPED: "抛弃了",
+          }[values.status],
+          body: values.comment,
+          rating: values.rating,
+        });
+      if (old?.comment && !values.comment)
+        await tx.timelineEvent.updateMany({
+          where: { userId: user.id, novelId, kind: "COLLECTION" },
+          data: { body: "" },
+        });
     });
     return { message: "小说收藏已保存" };
   }
@@ -141,11 +172,23 @@ export async function executeNovel(
         create: { userId: user.id, novelId: chapter.novelId },
         update: {},
       });
+      const old = await tx.novelProgress.findUnique({
+        where: { userId_chapterId: { userId: user.id, chapterId: chapter.id } },
+      });
+      let changed = false;
       if (command === "novel.progress.until") {
         const chapters = await tx.novelChapter.findMany({
           where: { novelId: chapter.novelId, number: { lte: chapter.number } },
           select: { id: true },
         });
+        const readCount = await tx.novelProgress.count({
+          where: {
+            userId: user.id,
+            chapterId: { in: chapters.map((c) => c.id) },
+            read: true,
+          },
+        });
+        changed = readCount !== chapters.length;
         await tx.novelProgress.createMany({
           data: chapters.map((c) => ({
             userId: user.id,
@@ -179,6 +222,36 @@ export async function executeNovel(
           update: values,
         });
       }
+      if (command === "novel.chapter.comment") {
+        if (data.comment && data.comment !== old?.comment)
+          await recordActivity(tx, {
+            userId: user.id,
+            novelId: chapter.novelId,
+            episodeId: chapter.id,
+            kind: "COMMENT",
+            label: `吐槽了第 ${chapter.number} 章`,
+            body: String(data.comment),
+          });
+        if (!data.comment)
+          await tx.timelineEvent.deleteMany({
+            where: {
+              userId: user.id,
+              novelId: chapter.novelId,
+              episodeId: chapter.id,
+              kind: "COMMENT",
+            },
+          });
+      } else if (
+        command === "novel.progress.until"
+          ? changed
+          : (old?.read ?? false) !== flag(data.read)
+      )
+        await recordActivity(tx, {
+          userId: user.id,
+          novelId: chapter.novelId,
+          kind: "PROGRESS",
+          label: `${command === "novel.progress.until" ? "读到了" : flag(data.read) ? "读过" : "撤销已读"}第 ${chapter.number} 章`,
+        });
     });
     return {
       message:
@@ -190,7 +263,12 @@ export async function executeNovel(
   if (command === "novel.review" || command === "novel.review.remove") {
     const novelId = id.parse(data.novelId);
     if (command.endsWith(".remove")) {
-      await db.novelReview.deleteMany({ where: { userId: user.id, novelId } });
+      await db.$transaction([
+        db.novelReview.deleteMany({ where: { userId: user.id, novelId } }),
+        db.timelineEvent.deleteMany({
+          where: { userId: user.id, novelId, kind: "REVIEW" },
+        }),
+      ]);
       return { redirect: `/novel/${novelId}/reviews` };
     }
     const title = z.string().min(1).max(120).parse(data.title),
@@ -201,11 +279,19 @@ export async function executeNovel(
         create: { userId: user.id, novelId },
         update: {},
       });
-      return tx.novelReview.upsert({
+      const saved = await tx.novelReview.upsert({
         where: { userId_novelId: { userId: user.id, novelId } },
         create: { userId: user.id, novelId, title, body },
         update: { title, body },
       });
+      await recordActivity(tx, {
+        userId: user.id,
+        novelId,
+        kind: "REVIEW",
+        label: "发表了长评",
+        body: title,
+      });
+      return saved;
     });
     return { redirect: `/novel-review/${review.id}` };
   }

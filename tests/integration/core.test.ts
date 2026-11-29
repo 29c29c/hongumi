@@ -1,3 +1,5 @@
+import { getTimeline } from "../../src/lib/timeline";
+import { saveDetail } from "../../src/lib/catalog";
 import {
   requestNovel,
   processCatalogJobs,
@@ -135,7 +137,7 @@ let admin: User,
   episodeId: string;
 before(async () => {
   await db.$executeRawUnsafe(
-    'TRUNCATE "CatalogJob", "Novel", "User", "Invitation", "Series", "Season", "Episode", "Collection", "Progress", "Review", "Subscription", "SeasonCandidate", "Notification", "MailJob", "Session", "AuthToken", "RateLimit", "JobRun" CASCADE',
+    'TRUNCATE "CatalogBlock", "CatalogJob", "Novel", "User", "Invitation", "Series", "Season", "Episode", "Collection", "Progress", "Review", "Subscription", "SeasonCandidate", "Notification", "MailJob", "Session", "AuthToken", "RateLimit", "JobRun" CASCADE',
   );
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   process.env.HONGGUO_URL = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -716,8 +718,9 @@ test("普通搜索漏续季时补查中文季数/裸数字，收录第一季即�
     fixture(93, "回归测试！第四季", "回归制作方"),
   ];
   try {
-    const { searchSource, searchSourcePage } =
-      await import("../../src/lib/upstream");
+    const { searchSource, searchSourcePage } = await import(
+      "../../src/lib/upstream"
+    );
     assert.equal((await searchSourcePage("回归测试")).items.length, 1);
     assert.equal((await searchSource("回归测试")).items.length, 4);
     const first = await importSeason("test-season-90");
@@ -1114,4 +1117,488 @@ test("优先官方合集与季号归档裸数字续作，不合并同名的另�
     available = old;
     identityFixtures = undefined;
   }
+});
+
+test("个人说明仅修改本人；时间胶囊记录活动并隐藏私密快照和私密收藏", async () => {
+  const owner = await db.user.create({
+    data: {
+      username: "capsule-owner",
+      email: "capsule@test.invalid",
+      passwordHash: a.passwordHash,
+      verifiedAt: new Date(),
+    },
+  });
+  await execute(
+    "profile.bio",
+    { bio: "第一行\n<script>仅作文字</script>", userId: b.id },
+    owner,
+  );
+  assert.equal(
+    (await db.user.findUniqueOrThrow({ where: { id: owner.id } })).bio,
+    "第一行\n<script>仅作文字</script>",
+  );
+  assert.notEqual(
+    (await db.user.findUniqueOrThrow({ where: { id: b.id } })).bio,
+    "第一行\n<script>仅作文字</script>",
+  );
+  const series = await db.series.create({
+    data: { title: "胶囊测试", normalizedTitle: "胶囊测试" },
+  });
+  const season = await db.season.create({
+    data: {
+      sourceId: "capsule-season",
+      seriesId: series.id,
+      title: "胶囊剧",
+      episodeCount: 2,
+      episodes: {
+        create: [
+          { sourceId: "capsule-ep1", number: 1 },
+          { sourceId: "capsule-ep2", number: 2 },
+        ],
+      },
+    },
+  });
+  const ep = await db.episode.findFirstOrThrow({
+    where: { seasonId: season.id },
+  });
+  await execute(
+    "collection",
+    {
+      seasonId: season.id,
+      status: "DOING",
+      rating: 8,
+      comment: "公开收藏评价",
+    },
+    owner,
+  );
+  await execute("progress", { episodeId: ep.id, watched: true }, owner);
+  await execute(
+    "episode.comment",
+    { episodeId: ep.id, comment: "公开单集吐槽" },
+    owner,
+  );
+  await execute(
+    "review",
+    { seasonId: season.id, title: "公开长评标题", body: "长评正文" },
+    owner,
+  );
+  await execute("timeline.post", { body: "公开文字状态", userId: b.id }, owner);
+  await execute(
+    "timeline.post",
+    { body: "私密文字状态", private: true },
+    owner,
+  );
+  let publicFeed = await getTimeline(owner.id, undefined);
+  assert.equal(publicFeed.total, 5);
+  assert.ok(!JSON.stringify(publicFeed).includes("私密文字状态"));
+  assert.equal((await getTimeline(owner.id, owner.id)).total, 6);
+  await execute(
+    "collection",
+    {
+      seasonId: season.id,
+      status: "DOING",
+      rating: 8,
+      comment: "公开收藏评价",
+      private: true,
+    },
+    owner,
+  );
+  publicFeed = await getTimeline(owner.id, b.id);
+  assert.equal(publicFeed.total, 1);
+  assert.equal(publicFeed.events[0].body, "公开文字状态");
+  await execute(
+    "episode.comment",
+    { episodeId: ep.id, comment: "私密时期的内容" },
+    owner,
+  );
+  await execute(
+    "collection",
+    {
+      seasonId: season.id,
+      status: "DOING",
+      rating: 8,
+      comment: "公开收藏评价",
+      private: false,
+    },
+    owner,
+  );
+  assert.ok(
+    !JSON.stringify(await getTimeline(owner.id, b.id)).includes(
+      "私密时期的内容",
+    ),
+  );
+  const post = await db.timelineEvent.findFirstOrThrow({
+    where: { userId: owner.id, body: "公开文字状态" },
+  });
+  await execute("timeline.remove", { id: post.id }, b);
+  assert.ok(await db.timelineEvent.findUnique({ where: { id: post.id } }));
+  await execute("timeline.remove", { id: post.id }, owner);
+  assert.equal(
+    await db.timelineEvent.findUnique({ where: { id: post.id } }),
+    null,
+  );
+  const before = await db.timelineEvent.count({ where: { userId: owner.id } });
+  await execute("progress", { episodeId: ep.id, watched: true }, owner);
+  assert.equal(
+    await db.timelineEvent.count({ where: { userId: owner.id } }),
+    before,
+  );
+  await db.timelineEvent.createMany({
+    data: Array.from({ length: 21 }, (_, i) => ({
+      userId: owner.id,
+      kind: "POST",
+      label: "状态",
+      body: `分页状态${i}`,
+    })),
+  });
+  const page1 = await getTimeline(owner.id, owner.id, "comments", 1),
+    page2 = await getTimeline(owner.id, owner.id, "comments", 2);
+  assert.equal(page1.events.length, 20);
+  assert.ok(page2.events.length);
+  assert.ok(!page1.events.some((e) => page2.events.some((n) => e.id === n.id)));
+});
+test("小说时间胶囊去重批量进度、清除章节吐槽且遵守收藏隐私", async () => {
+  const novel = await db.novel.create({
+    data: {
+      sourceId: "capsule-novel",
+      title: "胶囊小说",
+      chapterCount: 2,
+      chapters: {
+        create: [
+          { sourceId: "capsule-chapter-1", number: 1, title: "第一章" },
+          { sourceId: "capsule-chapter-2", number: 2, title: "第二章" },
+        ],
+      },
+    },
+  });
+  const chapter = await db.novelChapter.findFirstOrThrow({
+    where: { novelId: novel.id },
+    orderBy: { number: "desc" },
+  });
+  await execute(
+    "novel.collection",
+    { novelId: novel.id, status: "DOING", rating: 9, private: true },
+    a,
+  );
+  await execute("novel.progress.until", { chapterId: chapter.id }, a);
+  const count = await db.timelineEvent.count({
+    where: { userId: a.id, novelId: novel.id },
+  });
+  await execute("novel.progress.until", { chapterId: chapter.id }, a);
+  assert.equal(
+    await db.timelineEvent.count({
+      where: { userId: a.id, novelId: novel.id },
+    }),
+    count,
+  );
+  await execute(
+    "novel.chapter.comment",
+    { chapterId: chapter.id, comment: "删除后不得留在动态" },
+    a,
+  );
+  assert.ok(
+    !(await getTimeline(a.id, b.id)).events.some((e) => e.novelId === novel.id),
+  );
+  await execute(
+    "novel.chapter.comment",
+    { chapterId: chapter.id, comment: "" },
+    a,
+  );
+  assert.equal(
+    await db.timelineEvent.count({
+      where: { userId: a.id, novelId: novel.id, kind: "COMMENT" },
+    }),
+    0,
+  );
+});
+test("账号修改密码校验旧密码和确认，成功撤销全部会话及重设令牌", async () => {
+  const owner = await db.user.create({
+    data: {
+      username: "password-owner",
+      email: "password@test.invalid",
+      passwordHash: await passwordHash("old-password-123"),
+      verifiedAt: new Date(),
+    },
+  });
+  const first = await newSession(owner.id),
+    second = await newSession(owner.id);
+  await db.authToken.create({
+    data: {
+      hash: hash("reset-before-change"),
+      userId: owner.id,
+      purpose: "reset",
+      expiresAt: new Date(Date.now() + 3600000),
+    },
+  });
+  await assert.rejects(
+    () =>
+      execute(
+        "password.change",
+        {
+          currentPassword: "wrong-password",
+          newPassword: "new-password-123",
+          confirmPassword: "new-password-123",
+        },
+        owner,
+      ),
+    /当前密码/,
+  );
+  assert.ok(await sessionUser(first.token));
+  await assert.rejects(
+    () =>
+      execute(
+        "password.change",
+        {
+          currentPassword: "old-password-123",
+          newPassword: "new-password-123",
+          confirmPassword: "different-password",
+        },
+        owner,
+      ),
+    /不一致/,
+  );
+  const result = await execute(
+    "password.change",
+    {
+      currentPassword: "old-password-123",
+      newPassword: "new-password-123",
+      confirmPassword: "new-password-123",
+      userId: b.id,
+    },
+    owner,
+  );
+  assert.equal(result.logout, true);
+  assert.equal(await sessionUser(first.token), null);
+  assert.equal(await sessionUser(second.token), null);
+  assert.equal(
+    await db.authToken.count({ where: { userId: owner.id, purpose: "reset" } }),
+    0,
+  );
+  const fresh = await db.user.findUniqueOrThrow({ where: { id: owner.id } });
+  assert.ok(await checkPassword("new-password-123", fresh.passwordHash));
+  assert.ok(!(await checkPassword("old-password-123", fresh.passwordHash)));
+});
+test("管理员删除单季清理所有用户记录与系列订阅，其他季度保留且后台无法复活", async () => {
+  const series = await db.series.create({
+    data: { title: "待删系列", normalizedTitle: "待删系列" },
+  });
+  const first = await db.season.create({
+    data: {
+      sourceId: "delete-first",
+      title: "待删第一季",
+      seriesId: series.id,
+      episodes: { create: [{ sourceId: "delete-ep", number: 1 }] },
+    },
+  });
+  const other = await db.season.create({
+    data: { sourceId: "delete-other", title: "保留季度", seriesId: series.id },
+  });
+  const ep = await db.episode.findFirstOrThrow({
+    where: { seasonId: first.id },
+  });
+  for (const user of [a, b]) {
+    await execute(
+      "collection",
+      {
+        seasonId: first.id,
+        status: "DOING",
+        rating: 9,
+        comment: "删除测试评价",
+      },
+      user,
+    );
+    await execute("progress", { episodeId: ep.id, watched: true }, user);
+    await execute(
+      "review",
+      { seasonId: first.id, title: "删除测试长评", body: "正文" },
+      user,
+    );
+    await db.subscription.create({
+      data: {
+        userId: user.id,
+        seriesId: series.id,
+        baselineIds: [first.sourceId],
+      },
+    });
+    const notification = await db.notification.create({
+      data: {
+        userId: user.id,
+        seasonId: first.id,
+        eventKey: `delete:${user.id}`,
+        title: "待删除通知",
+      },
+    });
+    await db.mailJob.create({
+      data: {
+        dedupeKey: `notification:${notification.id}`,
+        to: user.email,
+        subject: "待删除通知",
+        text: "删除测试",
+      },
+    });
+  }
+  await execute("collection", { seasonId: other.id, status: "WISH" }, b);
+  await db.catalogJob.create({
+    data: { key: "delete-job", kind: "original", sourceId: first.sourceId },
+  });
+  await assert.rejects(
+    () =>
+      execute(
+        "admin.catalog.delete",
+        { kind: "season", id: first.id, confirmation: first.title },
+        b,
+      ),
+    /管理员/,
+  );
+  await assert.rejects(
+    () =>
+      execute(
+        "admin.catalog.delete",
+        { kind: "season", id: first.id, confirmation: "错误名称" },
+        admin,
+      ),
+    /完整条目名称/,
+  );
+  assert.ok(await db.season.findUnique({ where: { id: first.id } }));
+  await execute(
+    "admin.catalog.delete",
+    { kind: "season", id: first.id, confirmation: first.title },
+    admin,
+  );
+  assert.equal(await db.season.findUnique({ where: { id: first.id } }), null);
+  assert.ok(await db.season.findUnique({ where: { id: other.id } }));
+  assert.equal(
+    await db.subscription.count({ where: { seriesId: series.id } }),
+    0,
+  );
+  assert.equal(await db.progress.count({ where: { episodeId: ep.id } }), 0);
+  assert.equal(await db.review.count({ where: { seasonId: first.id } }), 0);
+  assert.equal(await db.collection.count({ where: { seasonId: first.id } }), 0);
+  assert.equal(
+    await db.notification.count({ where: { seasonId: first.id } }),
+    0,
+  );
+  assert.equal(
+    await db.timelineEvent.count({ where: { seasonId: first.id } }),
+    0,
+  );
+  assert.equal(await db.mailJob.count({ where: { subject: "待删除通知" } }), 0);
+  assert.equal(await db.catalogJob.count({ where: { key: "delete-job" } }), 0);
+  await assert.rejects(() => importSeason(first.sourceId), /管理员删除/);
+  await assert.rejects(
+    () =>
+      db.$transaction((tx) =>
+        saveDetail(tx, {
+          sourceId: first.sourceId,
+          title: first.title,
+          producer: "测试",
+          cover: "",
+          episodeCount: 1,
+          summary: "",
+          metadata: {},
+          status: "",
+          episodes: [
+            { sourceId: "delete-ep", number: 1, title: "", duration: 0 },
+          ],
+        }),
+      ),
+    /管理员删除/,
+  );
+  const alias = await db.series.create({
+    data: { title: "别名", normalizedTitle: "别名", mergedIntoId: series.id },
+  });
+  await db.subscription.create({
+    data: { userId: a.id, seriesId: series.id, baselineIds: [] },
+  });
+  await execute(
+    "admin.catalog.delete",
+    { kind: "series", id: series.id, confirmation: series.title },
+    admin,
+  );
+  assert.equal(await db.series.findUnique({ where: { id: series.id } }), null);
+  assert.equal(await db.series.findUnique({ where: { id: alias.id } }), null);
+  assert.equal(await db.season.findUnique({ where: { id: other.id } }), null);
+  const block = await db.catalogBlock.findUniqueOrThrow({
+    where: { kind_sourceId: { kind: "season", sourceId: first.sourceId } },
+  });
+  await execute("admin.catalog.unblock", { id: block.id }, admin);
+  assert.equal(
+    await db.catalogBlock.findUnique({ where: { id: block.id } }),
+    null,
+  );
+});
+test("管理员删除小说级联清理阅读记录、改编关系与任务，保留短剧", async () => {
+  const novel = await db.novel.create({
+    data: {
+      sourceId: "9999000000000001",
+      title: "待删小说",
+      chapters: {
+        create: [{ sourceId: "9999000000000002", number: 1, title: "第一章" }],
+      },
+    },
+  });
+  const chapter = await db.novelChapter.findFirstOrThrow({
+    where: { novelId: novel.id },
+  });
+  const season = await db.season.findFirstOrThrow();
+  await db.adaptation.create({
+    data: { novelId: novel.id, sourceId: season.sourceId, seasonId: season.id },
+  });
+  for (const user of [a, b]) {
+    await execute(
+      "novel.collection",
+      { novelId: novel.id, status: "DOING", rating: 8 },
+      user,
+    );
+    await execute(
+      "novel.progress",
+      { chapterId: chapter.id, read: true },
+      user,
+    );
+    await execute(
+      "novel.review",
+      { novelId: novel.id, title: "小说长评", body: "测试正文" },
+      user,
+    );
+  }
+  await db.catalogJob.create({
+    data: {
+      key: "delete-novel-job",
+      kind: "novel",
+      sourceId: novel.sourceId,
+      novelId: novel.id,
+    },
+  });
+  await execute(
+    "admin.catalog.edit",
+    { kind: "novel", id: novel.id, title: "已修改小说", summary: "新的简介" },
+    admin,
+  );
+  await execute(
+    "admin.catalog.delete",
+    { kind: "novel", id: novel.id, confirmation: "已修改小说" },
+    admin,
+  );
+  assert.equal(await db.novel.findUnique({ where: { id: novel.id } }), null);
+  assert.equal(
+    await db.novelChapter.count({ where: { novelId: novel.id } }),
+    0,
+  );
+  assert.equal(
+    await db.novelCollection.count({ where: { novelId: novel.id } }),
+    0,
+  );
+  assert.equal(
+    await db.novelProgress.count({ where: { chapterId: chapter.id } }),
+    0,
+  );
+  assert.equal(await db.novelReview.count({ where: { novelId: novel.id } }), 0);
+  assert.equal(await db.adaptation.count({ where: { novelId: novel.id } }), 0);
+  assert.equal(
+    await db.timelineEvent.count({ where: { novelId: novel.id } }),
+    0,
+  );
+  assert.equal(await db.catalogJob.count({ where: { novelId: novel.id } }), 0);
+  assert.ok(await db.season.findUnique({ where: { id: season.id } }));
+  await assert.rejects(() => requestNovel(novel.sourceId), /管理员删除/);
 });

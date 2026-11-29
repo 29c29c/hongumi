@@ -25,6 +25,7 @@ model User {
   username String @unique
   email String @unique
   passwordHash String
+  bio String @default("")
   role Role @default(USER)
   verifiedAt DateTime?
   emailNotifications Boolean @default(true)
@@ -39,6 +40,7 @@ model User {
   novelCollections NovelCollection[]
   novelProgress NovelProgress[]
   novelReviews NovelReview[]
+  timeline TimelineEvent[]
 }
 model Session {
   hash String @id
@@ -92,19 +94,20 @@ model Season {
   syncedAt DateTime?
   syncError String?
   seriesId String
-  series Series @relation(fields:[seriesId], references:[id])
+  series Series @relation(fields:[seriesId], references:[id], onDelete:Cascade)
   createdAt DateTime @default(now())
   episodes Episode[]
   collections Collection[]
   reviews Review[]
   notifications Notification[]
   adaptations Adaptation[]
+  timeline TimelineEvent[]
   @@index([seriesId, number])
 }
 model Episode {
   id String @id @default(cuid())
   seasonId String
-  season Season @relation(fields:[seasonId], references:[id])
+  season Season @relation(fields:[seasonId], references:[id], onDelete:Cascade)
   sourceId String
   number Int
   title String @default("")
@@ -118,7 +121,7 @@ model Collection {
   userId String
   user User @relation(fields:[userId], references:[id], onDelete:Cascade)
   seasonId String
-  season Season @relation(fields:[seasonId], references:[id])
+  season Season @relation(fields:[seasonId], references:[id], onDelete:Cascade)
   status WatchStatus @default(DOING)
   private Boolean @default(false)
   rating Int?
@@ -133,7 +136,7 @@ model Progress {
   userId String
   user User @relation(fields:[userId], references:[id], onDelete:Cascade)
   episodeId String
-  episode Episode @relation(fields:[episodeId], references:[id])
+  episode Episode @relation(fields:[episodeId], references:[id], onDelete:Cascade)
   watched Boolean @default(false)
   comment String @default("")
   updatedAt DateTime @updatedAt
@@ -144,7 +147,7 @@ model Review {
   userId String
   user User @relation(fields:[userId], references:[id], onDelete:Cascade)
   seasonId String
-  season Season @relation(fields:[seasonId], references:[id])
+  season Season @relation(fields:[seasonId], references:[id], onDelete:Cascade)
   title String
   body String
   createdAt DateTime @default(now())
@@ -156,7 +159,7 @@ model Subscription {
   userId String
   user User @relation(fields:[userId], references:[id], onDelete:Cascade)
   seriesId String
-  series Series @relation(fields:[seriesId], references:[id])
+  series Series @relation(fields:[seriesId], references:[id], onDelete:Cascade)
   baselineIds String[]
   createdAt DateTime @default(now())
   @@unique([userId, seriesId])
@@ -164,7 +167,7 @@ model Subscription {
 model SeasonCandidate {
   id String @id @default(cuid())
   seriesId String
-  series Series @relation(fields:[seriesId], references:[id])
+  series Series @relation(fields:[seriesId], references:[id], onDelete:Cascade)
   sourceId String
   title String
   producer String @default("")
@@ -181,7 +184,7 @@ model Notification {
   userId String
   user User @relation(fields:[userId], references:[id], onDelete:Cascade)
   seasonId String
-  season Season @relation(fields:[seasonId], references:[id])
+  season Season @relation(fields:[seasonId], references:[id], onDelete:Cascade)
   eventKey String
   title String
   readAt DateTime?
@@ -234,11 +237,12 @@ model Novel {
   collections NovelCollection[]
   reviews NovelReview[]
   adaptations Adaptation[]
+  timeline TimelineEvent[]
 }
 model NovelChapter {
   id String @id @default(cuid())
   novelId String
-  novel Novel @relation(fields:[novelId], references:[id])
+  novel Novel @relation(fields:[novelId], references:[id], onDelete:Cascade)
   sourceId String
   number Int
   title String
@@ -252,7 +256,7 @@ model NovelCollection {
   userId String
   user User @relation(fields:[userId], references:[id], onDelete:Cascade)
   novelId String
-  novel Novel @relation(fields:[novelId], references:[id])
+  novel Novel @relation(fields:[novelId], references:[id], onDelete:Cascade)
   status WatchStatus @default(DOING)
   private Boolean @default(false)
   rating Int?
@@ -267,7 +271,7 @@ model NovelProgress {
   userId String
   user User @relation(fields:[userId], references:[id], onDelete:Cascade)
   chapterId String
-  chapter NovelChapter @relation(fields:[chapterId], references:[id])
+  chapter NovelChapter @relation(fields:[chapterId], references:[id], onDelete:Cascade)
   read Boolean @default(false)
   comment String @default("")
   updatedAt DateTime @updatedAt
@@ -278,7 +282,7 @@ model NovelReview {
   userId String
   user User @relation(fields:[userId], references:[id], onDelete:Cascade)
   novelId String
-  novel Novel @relation(fields:[novelId], references:[id])
+  novel Novel @relation(fields:[novelId], references:[id], onDelete:Cascade)
   title String
   body String
   createdAt DateTime @default(now())
@@ -288,10 +292,10 @@ model NovelReview {
 model Adaptation {
   id String @id @default(cuid())
   novelId String
-  novel Novel @relation(fields:[novelId], references:[id])
+  novel Novel @relation(fields:[novelId], references:[id], onDelete:Cascade)
   sourceId String
   seasonId String?
-  season Season? @relation(fields:[seasonId], references:[id])
+  season Season? @relation(fields:[seasonId], references:[id], onDelete:Cascade)
   origin String @default("official-detail")
   rejected Boolean @default(false)
   checkedAt DateTime @default(now())
@@ -312,4 +316,33 @@ model CatalogJob {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
   @@index([status, availableAt])
+}
+
+model TimelineEvent {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId],references:[id],onDelete:Cascade)
+  kind String
+  label String
+  body String @default("")
+  rating Int?
+  private Boolean @default(false)
+  seasonId String?
+  season Season? @relation(fields:[seasonId],references:[id],onDelete:Cascade)
+  novelId String?
+  novel Novel? @relation(fields:[novelId],references:[id],onDelete:Cascade)
+  episodeId String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([userId,createdAt])
+  @@index([seasonId])
+  @@index([novelId])
+}
+model CatalogBlock {
+  id String @id @default(cuid())
+  kind String
+  sourceId String
+  title String
+  createdAt DateTime @default(now())
+  @@unique([kind,sourceId])
 }

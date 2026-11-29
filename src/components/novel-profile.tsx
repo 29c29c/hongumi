@@ -1,3 +1,5 @@
+import ProfileHeader from "./profile-header";
+import TimelinePreview from "./timeline-preview";
 import Link from "next/link";
 import { db } from "@/lib/db";
 import { readingStatuses } from "@/lib/fanqie-rules";
@@ -10,7 +12,7 @@ export default async function NovelProfile({
   viewerId,
   input,
 }: {
-  owner: { id: string; username: string };
+  owner: { id: string; username: string; bio: string; createdAt: Date };
   viewerId?: string;
   input: { status?: string; sort?: string; page?: string };
 }) {
@@ -72,15 +74,7 @@ export default async function NovelProfile({
     `${root}?${new URLSearchParams({ type: "novel", ...(s ? { status: s } : {}), sort: order, page: String(p) })}`;
   return (
     <div className="profile-page">
-      <div className="page-heading">
-        <h1>{owner.username} 的收藏</h1>
-      </div>
-      <nav className="tabs">
-        <Link href={root}>短剧收藏</Link>
-        <Link className="active" href={`${root}?type=novel`}>
-          小说收藏
-        </Link>
-      </nav>
+      <ProfileHeader owner={owner} isOwner={mine} active="novel" />
       <nav className="tabs profile-tabs">
         <Link
           className={!status || status === "ALL" ? "active" : ""}
@@ -143,6 +137,7 @@ export default async function NovelProfile({
           <Link href={url(status, page + 1)}>下一页 →</Link>
         ) : null}
       </div>
+      {!status ? <TimelinePreview owner={owner} viewerId={viewerId} /> : null}
     </div>
   );
 }

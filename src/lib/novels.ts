@@ -1,3 +1,4 @@
+import { assertNotBlocked } from "./catalog-management";
 import { randomUUID } from "node:crypto";
 import { db, type Tx } from "./db";
 import {
@@ -21,19 +22,28 @@ export async function enqueueCatalog(
   // Empty-update Prisma upserts can use a read/create sequence. Use PostgreSQL
   // ON CONFLICT DO NOTHING so concurrent discoveries never fail with P2002.
   await client.catalogJob.createMany({
-    data: [{
-      kind,
-      sourceId,
-      novelId,
-      key,
-    }],
+    data: [
+      {
+        kind,
+        sourceId,
+        novelId,
+        key,
+      },
+    ],
     skipDuplicates: true,
   });
-  return client.catalogJob.findUniqueOrThrow({where:{key}});
+  return client.catalogJob.findUniqueOrThrow({ where: { key } });
 }
-async function ensureNovel(sourceId:string) {
-  await db.novel.createMany({data:[{sourceId,title:"正在获取小说资料…"}],skipDuplicates:true});
-  return db.novel.findUniqueOrThrow({where:{sourceId}});
+async function ensureNovel(sourceId: string) {
+  return db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`novel:${sourceId}`}))::text`;
+    await assertNotBlocked(tx, "novel", sourceId);
+    await tx.novel.createMany({
+      data: [{ sourceId, title: "正在获取小说资料…" }],
+      skipDuplicates: true,
+    });
+    return tx.novel.findUniqueOrThrow({ where: { sourceId } });
+  });
 }
 export async function requestNovel(sourceId: string) {
   fanqieId.parse(sourceId);
@@ -65,6 +75,12 @@ export async function recordAdaptation(
   seasonId?: string,
 ) {
   fanqieId.parse(sourceId);
+  if (
+    await db.catalogBlock.findUnique({
+      where: { kind_sourceId: { kind: "season", sourceId } },
+    })
+  )
+    return null;
   // Upsert never changes rejected: manual corrections survive subsequent official syncs.
   const relation = await db.adaptation.upsert({
     where: { novelId_sourceId: { novelId, sourceId } },
@@ -82,6 +98,7 @@ export async function saveNovel(
   return db.$transaction(
     async (tx) => {
       await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`novel:${detail.sourceId}`}))::text`;
+      await assertNotBlocked(tx, "novel", detail.sourceId);
       const novel = await tx.novel.upsert({
         where: { sourceId: detail.sourceId },
         create: { ...values, syncedAt: new Date() },

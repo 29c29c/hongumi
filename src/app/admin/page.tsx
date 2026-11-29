@@ -1,3 +1,4 @@
+import CatalogEntries from "@/components/catalog-entries";
 import CatalogAdmin from "@/components/catalog-admin";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -5,7 +6,15 @@ import { currentUser } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { Section, Time } from "@/components/ui";
 import { Form, Hidden } from "@/components/form";
-export default async function Admin() {
+export default async function Admin({
+  searchParams,
+}: {
+  searchParams: Promise<{
+    catalog?: string;
+    catalogQ?: string;
+    catalogPage?: string;
+  }>;
+}) {
   const u = await currentUser();
   if (u?.role !== "ADMIN") notFound();
   const [candidates, series, seasons, mail, jobs] = await Promise.all([
@@ -36,7 +45,8 @@ export default async function Admin() {
       </div>
       <div className="two-columns">
         <main>
-          <CatalogAdmin/>
+          <CatalogEntries input={await searchParams} />
+          <CatalogAdmin />
           <Section title={`待审核季度 · ${candidates.length}`}>
             {!candidates.length ? (
               <p className="muted">暂无待审核候选。</p>

@@ -1,3 +1,6 @@
+import { normalize } from "./rules";
+import { recordActivity } from "./timeline";
+import { deleteCatalog } from "./catalog-management";
 import { executeNovel } from "./novel-commands";
 import { z } from "zod";
 import type { User } from "@prisma/client";
@@ -144,9 +147,117 @@ export async function execute(
     return { logout: true, redirect: "/account" };
   }
   await rateLimit(`write:${user.id}`, 180, 60);
-  if (command.startsWith("novel.") || command.startsWith("admin.novel.")) return executeNovel(command, data, user);
+  if (command === "profile.bio") {
+    await db.user.update({
+      where: { id: user.id },
+      data: {
+        bio: z
+          .string()
+          .max(5000)
+          .parse(data.bio || ""),
+      },
+    });
+    return { message: "个人说明已保存" };
+  }
+  if (command === "password.change") {
+    await rateLimit(`password-change:${user.id}`, 5, 900);
+    const next = password.parse(data.newPassword);
+    if (next !== data.confirmPassword)
+      throw new Error("两次输入的新密码不一致");
+    const fresh = await db.user.findUniqueOrThrow({ where: { id: user.id } });
+    if (
+      !(await checkPassword(
+        z.string().max(128).parse(data.currentPassword),
+        fresh.passwordHash,
+      ))
+    )
+      throw new Error("当前密码不正确");
+    if (await checkPassword(next, fresh.passwordHash))
+      throw new Error("新密码不能与当前密码相同");
+    const encoded = await passwordHash(next);
+    await db.$transaction(async (tx) => {
+      const changed = await tx.user.updateMany({
+        where: { id: user.id, passwordHash: fresh.passwordHash },
+        data: { passwordHash: encoded },
+      });
+      if (!changed.count) throw new Error("账户密码已变更，请重新登录后重试");
+      await tx.session.deleteMany({ where: { userId: user.id } });
+      await tx.authToken.deleteMany({
+        where: { userId: user.id, purpose: "reset" },
+      });
+    });
+    return { logout: true, redirect: "/account?password=changed" };
+  }
+  if (command === "timeline.post") {
+    const body = z
+      .string()
+      .trim()
+      .min(1, "请输入吐槽内容")
+      .max(2000)
+      .parse(data.body);
+    await rateLimit(`timeline:${user.id}`, 20, 3600);
+    await db.timelineEvent.create({
+      data: {
+        userId: user.id,
+        kind: "POST",
+        label: "发布了一条吐槽",
+        body,
+        private: flag(data.private),
+      },
+    });
+    return { message: "吐槽已发布" };
+  }
+  if (command === "timeline.remove") {
+    await db.timelineEvent.deleteMany({
+      where: { id: id.parse(data.id), userId: user.id },
+    });
+    return { message: "动态已删除" };
+  }
+
+  if (command.startsWith("novel.") || command.startsWith("admin.novel."))
+    return executeNovel(command, data, user);
   if (command.startsWith("admin.")) {
     if (user.role !== "ADMIN") throw new Error("需要管理员权限");
+    if (command === "admin.catalog.delete")
+      return deleteCatalog(
+        z.enum(["season", "series", "novel"]).parse(data.kind),
+        id.parse(data.id),
+        z.string().max(300).parse(data.confirmation),
+      );
+    if (command === "admin.catalog.unblock") {
+      await db.catalogBlock.deleteMany({ where: { id: id.parse(data.id) } });
+      return { message: "已解除自动收录屏蔽，可重新导入条目" };
+    }
+    if (command === "admin.catalog.edit") {
+      const kind = z.enum(["season", "novel", "series"]).parse(data.kind),
+        target = id.parse(data.id);
+      const title = z.string().trim().min(1).max(200).parse(data.title);
+      if (kind === "series")
+        await db.series.update({ where: { id: target }, data: { title } });
+      else if (kind === "season")
+        await db.season.update({
+          where: { id: target },
+          data: {
+            title,
+            summary: z
+              .string()
+              .max(10000)
+              .parse(data.summary || ""),
+          },
+        });
+      else
+        await db.novel.update({
+          where: { id: target },
+          data: {
+            title,
+            summary: z
+              .string()
+              .max(10000)
+              .parse(data.summary || ""),
+          },
+        });
+      return { message: "条目信息已保存，上游重新同步可能更新这些字段" };
+    }
     if (command === "admin.invite") {
       const code = secret().slice(0, 24);
       await db.invitation.create({
@@ -259,10 +370,41 @@ export async function execute(
         .max(2000)
         .parse(data.comment || ""),
     };
-    await db.collection.upsert({
-      where: { userId_seasonId: { userId: user.id, seasonId } },
-      create: { userId: user.id, seasonId, ...values },
-      update: values,
+    await db.$transaction(async (tx) => {
+      const old = await tx.collection.findUnique({
+        where: { userId_seasonId: { userId: user.id, seasonId } },
+      });
+      await tx.collection.upsert({
+        where: { userId_seasonId: { userId: user.id, seasonId } },
+        create: { userId: user.id, seasonId, ...values },
+        update: values,
+      });
+      if (
+        !old ||
+        old.status !== values.status ||
+        old.rating !== values.rating ||
+        old.comment !== values.comment
+      ) {
+        await recordActivity(tx, {
+          userId: user.id,
+          seasonId,
+          kind: "COLLECTION",
+          label: {
+            WISH: "想看",
+            DOING: "在看",
+            DONE: "看过",
+            ON_HOLD: "搁置了",
+            DROPPED: "抛弃了",
+          }[values.status],
+          body: values.comment,
+          rating: values.rating,
+        });
+      }
+      if (old?.comment && !values.comment)
+        await tx.timelineEvent.updateMany({
+          where: { userId: user.id, seasonId, kind: "COLLECTION" },
+          data: { body: "" },
+        });
     });
     return { message: "收藏已保存" };
   }
@@ -298,11 +440,40 @@ export async function execute(
                 .max(2000)
                 .parse(data.comment || ""),
             };
+      const old = await tx.progress.findUnique({
+        where: { userId_episodeId: { userId: user.id, episodeId: episode.id } },
+      });
       await tx.progress.upsert({
         where: { userId_episodeId: { userId: user.id, episodeId: episode.id } },
         create: { userId: user.id, episodeId: episode.id, ...values },
         update: values,
       });
+      if (
+        command === "progress" &&
+        (old?.watched ?? false) !== flag(data.watched)
+      )
+        await recordActivity(tx, {
+          userId: user.id,
+          seasonId: episode.seasonId,
+          episodeId: episode.id,
+          kind: "PROGRESS",
+          label: `${flag(data.watched) ? "看过" : "撤销看过"}第 ${episode.number} 集`,
+        });
+      if (command === "episode.comment" && old?.comment !== data.comment) {
+        if (data.comment)
+          await recordActivity(tx, {
+            userId: user.id,
+            seasonId: episode.seasonId,
+            episodeId: episode.id,
+            kind: "COMMENT",
+            label: `吐槽了第 ${episode.number} 集`,
+            body: String(data.comment),
+          });
+        else
+          await tx.timelineEvent.deleteMany({
+            where: { userId: user.id, episodeId: episode.id, kind: "COMMENT" },
+          });
+      }
     });
     return { message: command === "progress" ? "进度已更新" : "吐槽已保存" };
   }
@@ -321,11 +492,26 @@ export async function execute(
       const episodes = await tx.episode.findMany({
         where: { seasonId: episode.seasonId, number: { lte: episode.number } },
       });
+      const before = await tx.progress.count({
+        where: {
+          userId: user.id,
+          watched: true,
+          episodeId: { in: episodes.map((e) => e.id) },
+        },
+      });
       for (const e of episodes)
         await tx.progress.upsert({
           where: { userId_episodeId: { userId: user.id, episodeId: e.id } },
           create: { userId: user.id, episodeId: e.id, watched: true },
           update: { watched: true },
+        });
+      if (before < episodes.length)
+        await recordActivity(tx, {
+          userId: user.id,
+          seasonId: episode.seasonId,
+          episodeId: episode.id,
+          kind: "PROGRESS",
+          label: `看到了第 ${episode.number} 集`,
         });
     });
     return { message: `已标记看到第 ${episode.number} 集` };
@@ -333,7 +519,12 @@ export async function execute(
   if (command === "review" || command === "review.remove") {
     const seasonId = id.parse(data.seasonId);
     if (command === "review.remove") {
-      await db.review.deleteMany({ where: { userId: user.id, seasonId } });
+      await db.$transaction([
+        db.review.deleteMany({ where: { userId: user.id, seasonId } }),
+        db.timelineEvent.deleteMany({
+          where: { userId: user.id, seasonId, kind: "REVIEW" },
+        }),
+      ]);
       return { redirect: `/subject/${seasonId}/reviews` };
     }
     const title = z.string().min(1).max(120).parse(data.title),
@@ -344,11 +535,19 @@ export async function execute(
         create: { userId: user.id, seasonId },
         update: {},
       });
-      return tx.review.upsert({
+      const saved = await tx.review.upsert({
         where: { userId_seasonId: { userId: user.id, seasonId } },
         create: { userId: user.id, seasonId, title, body },
         update: { title, body },
       });
+      await recordActivity(tx, {
+        userId: user.id,
+        seasonId,
+        kind: "REVIEW",
+        label: "发表了长评",
+        body: title,
+      });
+      return saved;
     });
     return { redirect: `/review/${review.id}` };
   }
