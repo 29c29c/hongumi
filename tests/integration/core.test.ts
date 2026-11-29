@@ -32,6 +32,7 @@ import {
   subscribe,
   discoverSeries,
   approveCandidate,
+  notifyNewSeason,
 } from "../../src/lib/catalog";
 import { visibleCollection, publicReviews } from "../../src/lib/queries";
 import {
@@ -2544,4 +2545,405 @@ test("标签迁移回填旧短剧分类，并只为真实小说源建立一次�
     assert.equal(jobs[0].novelId, "real-book");
     assert.equal(jobs[0].key, "novel:7291819742505995283:real-book:tags-v1");
   });
+});
+
+test("自动订阅默认关闭；开启补齐去重、所有收藏入口生效，关闭和手动取消均得到保留", async () => {
+  const owner = await db.user.create({
+    data: {
+      username: "auto-owner",
+      email: "auto@test.invalid",
+      passwordHash: a.passwordHash,
+      verifiedAt: new Date(),
+      emailNotifications: false,
+    },
+  });
+  assert.equal(owner.autoSubscribeSeries, false);
+  const make = async (name: string) => {
+    const series = await db.series.create({
+      data: { title: name, normalizedTitle: name },
+    });
+    const season = await db.season.create({
+      data: {
+        sourceId: name,
+        seriesId: series.id,
+        title: name,
+        episodes: { create: { sourceId: `${name}-ep`, number: 1 } },
+      },
+    });
+    return { series, season };
+  };
+  const first = await make("auto-existing"),
+    manual = await make("auto-manual");
+  const another = await db.season.create({
+    data: {
+      sourceId: "auto-existing-2",
+      seriesId: first.series.id,
+      title: "同系列另一季",
+      number: 2,
+    },
+  });
+  await execute(
+    "collection",
+    {
+      seasonId: first.season.id,
+      status: "DROPPED",
+      rating: 7,
+      comment: "私密收藏保留",
+      private: true,
+    },
+    owner,
+  );
+  await execute(
+    "collection.status",
+    { seasonId: another.id, status: "WISH" },
+    owner,
+  );
+  await execute(
+    "collection.status",
+    { seasonId: manual.season.id, status: "DONE" },
+    owner,
+  );
+  assert.equal(await db.subscription.count({ where: { userId: owner.id } }), 0);
+  await db.subscription.create({
+    data: {
+      userId: owner.id,
+      seriesId: manual.series.id,
+      baselineIds: ["manual-baseline"],
+    },
+  });
+  sourceFail = true;
+  try {
+    await execute(
+      "settings.auto-subscribe",
+      { autoSubscribeSeries: true, userId: b.id },
+      owner,
+    );
+    assert.equal(
+      (await db.user.findUniqueOrThrow({ where: { id: b.id } }))
+        .autoSubscribeSeries,
+      false,
+    );
+    assert.equal(
+      await db.subscription.count({ where: { userId: owner.id } }),
+      2,
+    );
+    assert.equal(
+      (await db.user.findUniqueOrThrow({ where: { id: owner.id } }))
+        .emailNotifications,
+      false,
+    );
+    const added = await db.subscription.findUniqueOrThrow({
+      where: {
+        userId_seriesId: { userId: owner.id, seriesId: first.series.id },
+      },
+    });
+    assert.equal(added.baselineReady, false);
+    assert.ok(
+      await db.jobRun.findUnique({
+        where: { key: `auto-baseline:${added.id}:${first.series.id}` },
+      }),
+    );
+    const kept = await db.subscription.findUniqueOrThrow({
+      where: {
+        userId_seriesId: { userId: owner.id, seriesId: manual.series.id },
+      },
+    });
+    assert.equal(kept.baselineReady, true);
+    assert.deepEqual(kept.baselineIds, ["manual-baseline"]);
+    assert.equal(
+      (
+        await db.collection.findUniqueOrThrow({
+          where: {
+            userId_seasonId: { userId: owner.id, seasonId: first.season.id },
+          },
+        })
+      ).private,
+      true,
+    );
+    await execute(
+      "subscribe",
+      { seriesId: first.series.id, enabled: false },
+      owner,
+    );
+    await execute(
+      "collection.status",
+      { seasonId: first.season.id, status: "DOING" },
+      owner,
+    );
+    await execute(
+      "settings.auto-subscribe",
+      { autoSubscribeSeries: true },
+      owner,
+    );
+    assert.equal(
+      await db.subscription.count({
+        where: { userId: owner.id, seriesId: first.series.id },
+      }),
+      0,
+    );
+    for (const mode of [
+      "collection",
+      "collection.status",
+      "progress",
+      "progress.until",
+      "review",
+    ]) {
+      const target = await make(`auto-new-${mode.replaceAll(".", "-")}`);
+      const episode = await db.episode.findFirstOrThrow({
+        where: { seasonId: target.season.id },
+      });
+      await execute(
+        mode,
+        {
+          seasonId: target.season.id,
+          status: "DOING",
+          episodeId: episode.id,
+          watched: true,
+          title: "长评",
+          body: "测试正文",
+        },
+        owner,
+      );
+      assert.equal(
+        await db.subscription.count({
+          where: { userId: owner.id, seriesId: target.series.id },
+        }),
+        1,
+      );
+    }
+    const pendingOld = await make("auto-pending-merge"),
+      empty = await db.series.create({
+        data: {
+          title: "自动待初始化迁入",
+          normalizedTitle: "自动待初始化迁入",
+        },
+      });
+    await execute(
+      "collection.status",
+      { seasonId: pendingOld.season.id, status: "WISH" },
+      owner,
+    );
+    await execute(
+      "admin.move",
+      { seasonId: pendingOld.season.id, seriesId: empty.id, number: 1 },
+      admin,
+    );
+    const transferred = await db.subscription.findUniqueOrThrow({
+      where: { userId_seriesId: { userId: owner.id, seriesId: empty.id } },
+    });
+    assert.equal(transferred.baselineReady, false);
+    assert.ok(
+      await db.jobRun.findUnique({
+        where: { key: `auto-baseline:${transferred.id}:${empty.id}` },
+      }),
+    );
+    await execute(
+      "admin.move",
+      { seasonId: pendingOld.season.id, seriesId: manual.series.id, number: 2 },
+      admin,
+    );
+    assert.equal(
+      (
+        await db.subscription.findUniqueOrThrow({
+          where: {
+            userId_seriesId: { userId: owner.id, seriesId: manual.series.id },
+          },
+        })
+      ).baselineReady,
+      true,
+    );
+    const count = await db.subscription.count({ where: { userId: owner.id } });
+    const novel = await db.novel.create({
+      data: { sourceId: "auto-scope-novel", title: "小说不按改编剧当季度" },
+    });
+    await execute(
+      "novel.collection.status",
+      { novelId: novel.id, status: "DOING" },
+      owner,
+    );
+    assert.equal(
+      await db.subscription.count({ where: { userId: owner.id } }),
+      count,
+    );
+    await execute(
+      "settings.auto-subscribe",
+      { autoSubscribeSeries: false },
+      owner,
+    );
+    assert.equal(
+      await db.subscription.count({ where: { userId: owner.id } }),
+      count,
+    );
+    const disabled = await make("auto-disabled");
+    await execute(
+      "collection.status",
+      { seasonId: disabled.season.id, status: "DOING" },
+      owner,
+    );
+    assert.equal(
+      await db.subscription.count({
+        where: { userId: owner.id, seriesId: disabled.series.id },
+      }),
+      0,
+    );
+    await execute(
+      "settings.auto-subscribe",
+      { autoSubscribeSeries: true },
+      owner,
+    );
+    assert.equal(
+      await db.subscription.count({
+        where: { userId: owner.id, seriesId: disabled.series.id },
+      }),
+      1,
+    );
+    assert.equal(
+      await db.subscription.count({
+        where: { userId: owner.id, seriesId: first.series.id },
+      }),
+      1,
+    );
+    await assert.rejects(
+      () =>
+        execute("settings.auto-subscribe", { autoSubscribeSeries: true }, null),
+      /登录/,
+    );
+    await execute(
+      "settings.auto-subscribe",
+      { autoSubscribeSeries: false },
+      owner,
+    );
+  } finally {
+    sourceFail = false;
+  }
+  const race = await db.user.create({
+      data: {
+        username: "auto-race",
+        email: "auto-race@test.invalid",
+        passwordHash: a.passwordHash,
+      },
+    }),
+    target = await make("auto-race-target");
+  await Promise.all([
+    execute("settings.auto-subscribe", { autoSubscribeSeries: true }, race),
+    execute(
+      "collection.status",
+      { seasonId: target.season.id, status: "DOING" },
+      race,
+    ),
+  ]);
+  assert.equal(
+    await db.subscription.count({
+      where: { userId: race.id, seriesId: target.series.id },
+    }),
+    1,
+  );
+});
+
+test("自动订阅基线异步持久化，失败重试不补发历史，之后新季只通知一次，取消不复活", async () => {
+  available = [
+    fixture(81, "自动基线第1季", "自动基线制作"),
+    fixture(82, "自动基线第2季", "自动基线制作"),
+  ];
+  identityFixtures = undefined;
+  regressionSearch = false;
+  sourceFail = false;
+  const owner = await db.user.create({
+    data: {
+      username: "auto-baseline",
+      email: "auto-baseline@test.invalid",
+      passwordHash: a.passwordHash,
+      verifiedAt: new Date(),
+      emailNotifications: false,
+    },
+  });
+  const first = await importSeason(available[0].series_id, undefined, {
+    discover: false,
+  });
+  await execute(
+    "settings.auto-subscribe",
+    { autoSubscribeSeries: true },
+    owner,
+  );
+  await execute(
+    "collection.status",
+    { seasonId: first.id, status: "DOING" },
+    owner,
+  );
+  const pending = await db.subscription.findUniqueOrThrow({
+    where: { userId_seriesId: { userId: owner.id, seriesId: first.seriesId } },
+  });
+  const key = `auto-baseline:${pending.id}:${first.seriesId}`;
+  const oldSeason = await db.season.create({
+    data: {
+      seriesId: first.seriesId,
+      sourceId: available[1].series_id,
+      title: available[1].title,
+      producer: "自动基线制作",
+      number: 2,
+      explicitNumber: true,
+    },
+  });
+  await db.$transaction((tx) =>
+    notifyNewSeason(tx, first.seriesId, oldSeason.id),
+  );
+  assert.equal(await db.notification.count({ where: { userId: owner.id } }), 0);
+  sourceFail = true;
+  try {
+    await tick();
+    assert.equal(
+      (await db.subscription.findUniqueOrThrow({ where: { id: pending.id } }))
+        .baselineReady,
+      false,
+    );
+    assert.ok(
+      (await db.jobRun.findUniqueOrThrow({ where: { key } })).attempts >= 1,
+    );
+  } finally {
+    sourceFail = false;
+  }
+  await db.jobRun.update({
+    where: { key },
+    data: { availableAt: new Date(0) },
+  });
+  await tick();
+  const ready = await db.subscription.findUniqueOrThrow({
+    where: { id: pending.id },
+  });
+  assert.equal(ready.baselineReady, true);
+  assert.ok(ready.baselineIds.includes(oldSeason.sourceId));
+  assert.ok((await db.jobRun.findUniqueOrThrow({ where: { key } })).finishedAt);
+  assert.equal(await db.notification.count({ where: { userId: owner.id } }), 0);
+  available.push(fixture(83, "自动基线第3季", "自动基线制作"));
+  await discoverSeries(first.seriesId);
+  await discoverSeries(first.seriesId);
+  assert.equal(await db.notification.count({ where: { userId: owner.id } }), 1);
+  assert.equal(await db.collection.count({ where: { userId: owner.id } }), 1);
+  const cancelSeries = await db.series.create({
+      data: { title: "取消自动订阅", normalizedTitle: "取消自动订阅" },
+    }),
+    cancel = await db.season.create({
+      data: {
+        sourceId: "auto-cancel-source",
+        seriesId: cancelSeries.id,
+        title: "取消自动订阅",
+      },
+    });
+  await execute(
+    "collection.status",
+    { seasonId: cancel.id, status: "WISH" },
+    owner,
+  );
+  await execute(
+    "subscribe",
+    { seriesId: cancelSeries.id, enabled: false },
+    owner,
+  );
+  await tick();
+  assert.equal(
+    await db.subscription.count({
+      where: { userId: owner.id, seriesId: cancelSeries.id },
+    }),
+    0,
+  );
 });

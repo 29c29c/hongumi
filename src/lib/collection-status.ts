@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { autoSubscribeCollection } from "./auto-subscribe";
 import { db } from "./db";
 import { recordActivity } from "./timeline";
 import { statuses } from "./rules";
@@ -30,6 +31,7 @@ export async function setCollectionStatus(
           label: readingStatuses[status],
         });
     } else {
+      await autoSubscribeCollection(tx, userId, target);
       const old = await tx.collection.findUnique({
         where: { userId_seasonId: { userId, seasonId: target } },
       });

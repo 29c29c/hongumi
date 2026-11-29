@@ -29,6 +29,7 @@ model User {
   role Role @default(USER)
   verifiedAt DateTime?
   emailNotifications Boolean @default(true)
+  autoSubscribeSeries Boolean @default(false)
   createdAt DateTime @default(now())
   sessions Session[]
   tokens AuthToken[]
@@ -163,8 +164,10 @@ model Subscription {
   seriesId String
   series Series @relation(fields:[seriesId], references:[id], onDelete:Cascade)
   baselineIds String[]
+  baselineReady Boolean @default(true)
   createdAt DateTime @default(now())
   @@unique([userId, seriesId])
+  @@index([seriesId, baselineReady])
 }
 model SeasonCandidate {
   id String @id @default(cuid())

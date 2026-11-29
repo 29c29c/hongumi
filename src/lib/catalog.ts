@@ -172,7 +172,7 @@ export async function notifyNewSeason(
 ) {
   const season = await tx.season.findUniqueOrThrow({ where: { id: seasonId } });
   const subscriptions = await tx.subscription.findMany({
-    where: { seriesId },
+    where: { seriesId, baselineReady: true },
     include: { user: true },
   });
   for (const sub of subscriptions) {
@@ -273,6 +273,19 @@ export async function discoverSeries(seriesId: string) {
           });
         }
         const seasons = await tx.season.findMany({ where: { seriesId } });
+        await tx.subscription.updateMany({
+          where: { seriesId, baselineReady: false },
+          data: {
+            baselineReady: true,
+            baselineIds: [
+              ...new Set([
+                first.sourceId,
+                ...seasons.map((s) => s.sourceId),
+                ...candidates.map((c) => c.sourceId),
+              ]),
+            ],
+          },
+        });
         for (const c of candidates) {
           if (
             await tx.catalogBlock.findUnique({
@@ -364,7 +377,7 @@ export async function subscribe(userId: string, seriesId: string) {
   const existing = await db.subscription.findUnique({
     where: { userId_seriesId: { userId, seriesId } },
   });
-  if (existing) return existing;
+  if (existing?.baselineReady) return existing;
   const baselineIds = await discoverSeries(seriesId);
   return db.$transaction(async (tx) => {
     await lockSeries(tx, seriesId);
@@ -418,11 +431,22 @@ export async function transferEmptySeries(
         ...(existing?.baselineIds || []),
       ]),
     ];
-    await tx.subscription.upsert({
+    const baselineReady = existing?.baselineReady ?? sub.baselineReady;
+    const moved = await tx.subscription.upsert({
       where: { userId_seriesId: { userId: sub.userId, seriesId: newId } },
-      create: { userId: sub.userId, seriesId: newId, baselineIds },
-      update: { baselineIds },
+      create: {
+        userId: sub.userId,
+        seriesId: newId,
+        baselineIds,
+        baselineReady,
+      },
+      update: { baselineIds, baselineReady },
     });
+    if (!baselineReady)
+      await tx.jobRun.createMany({
+        data: [{ key: `auto-baseline:${moved.id}:${newId}` }],
+        skipDuplicates: true,
+      });
   }
   await tx.subscription.deleteMany({ where: { seriesId: oldId } });
   await tx.series.update({

@@ -67,6 +67,25 @@ export default async function Settings() {
             <button className="primary">修改密码并重新登录</button>
           </Form>
         </Section>
+        <Section title="自动订阅系列">
+          <Form command="settings.auto-subscribe">
+            <label className="check">
+              <input
+                type="checkbox"
+                name="autoSubscribeSeries"
+                defaultChecked={u.autoSubscribeSeries}
+              />
+              收藏短剧时自动订阅所属系列
+            </label>
+            <p className="muted">
+              开启后补齐已有短剧收藏的系列订阅，包含所有收藏状态和私密收藏；新增收藏也会自动订阅。已有季度基线在后台建立，不补发历史提醒。
+            </p>
+            <p className="muted">
+              关闭后保留已有订阅，可在系列页单独取消；修改已有收藏不会重新添加手动取消的订阅。
+            </p>
+            <button className="primary">保存自动订阅设置</button>
+          </Form>
+        </Section>
         <Section title="邮件通知">
           <p>{u.email}</p>
           <Form command="settings">

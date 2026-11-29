@@ -1,4 +1,5 @@
 import { normalize } from "./rules";
+import { autoSubscribeCollection, saveAutoSubscribe } from "./auto-subscribe";
 import { setCollectionStatus } from "./collection-status";
 import { batchItems, attachSeasons } from "./admin-bulk";
 import { requestNovel } from "./novels";
@@ -442,6 +443,7 @@ export async function execute(
         .parse(data.comment || ""),
     };
     await db.$transaction(async (tx) => {
+      await autoSubscribeCollection(tx, user.id, seasonId);
       const old = await tx.collection.findUnique({
         where: { userId_seasonId: { userId: user.id, seasonId } },
       });
@@ -495,6 +497,7 @@ export async function execute(
       where: { id: id.parse(data.episodeId) },
     });
     await db.$transaction(async (tx) => {
+      await autoSubscribeCollection(tx, user.id, episode.seasonId);
       await tx.collection.upsert({
         where: {
           userId_seasonId: { userId: user.id, seasonId: episode.seasonId },
@@ -553,6 +556,7 @@ export async function execute(
       where: { id: id.parse(data.episodeId) },
     });
     await db.$transaction(async (tx) => {
+      await autoSubscribeCollection(tx, user.id, episode.seasonId);
       await tx.collection.upsert({
         where: {
           userId_seasonId: { userId: user.id, seasonId: episode.seasonId },
@@ -601,6 +605,7 @@ export async function execute(
     const title = z.string().min(1).max(120).parse(data.title),
       body = z.string().min(1).max(30000).parse(data.body);
     const review = await db.$transaction(async (tx) => {
+      await autoSubscribeCollection(tx, user.id, seasonId);
       await tx.collection.upsert({
         where: { userId_seasonId: { userId: user.id, seasonId } },
         create: { userId: user.id, seasonId },
@@ -642,6 +647,8 @@ export async function execute(
     });
     return { message: "已标记已读" };
   }
+  if (command === "settings.auto-subscribe")
+    return saveAutoSubscribe(user.id, flag(data.autoSubscribeSeries));
   if (command === "settings") {
     await db.user.update({
       where: { id: user.id },

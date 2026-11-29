@@ -32,6 +32,7 @@ export async function tick() {
         orderBy: { startedAt: "asc" },
         take: 50,
       });
+      const outcomes = new Map<string, string | null>();
       for (const job of pending) {
         const seriesId = job.key.split(":").at(-1)!;
         if (!(await db.subscription.count({ where: { seriesId } }))) {
@@ -41,8 +42,35 @@ export async function tick() {
           });
           continue;
         }
+        if (
+          job.key.startsWith("auto-baseline:") &&
+          !(await db.subscription.count({
+            where: { seriesId, baselineReady: false },
+          }))
+        ) {
+          await tx.jobRun.update({
+            where: { key: job.key },
+            data: {
+              finishedAt: new Date(),
+              error: "基线已建立或订阅已取消，跳过",
+            },
+          });
+          continue;
+        }
         try {
-          await discoverSeries(seriesId);
+          if (!outcomes.has(seriesId)) {
+            try {
+              await discoverSeries(seriesId);
+              outcomes.set(seriesId, null);
+            } catch (e) {
+              outcomes.set(
+                seriesId,
+                e instanceof Error ? e.message : "检查失败",
+              );
+              throw e;
+            }
+          } else if (outcomes.get(seriesId))
+            throw new Error(outcomes.get(seriesId)!);
           await tx.jobRun.update({
             where: { key: job.key },
             data: {

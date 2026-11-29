@@ -37,7 +37,7 @@ export default async function SeriesPage({
       </div>
       <div className="two-columns">
         <main>
-          <OriginalRelations seasonIds={series.seasons.map(s=>s.id)}/>
+          <OriginalRelations seasonIds={series.seasons.map((s) => s.id)} />
           <Section title="季度条目">
             {series.seasons.map((s) => (
               <SeasonRow season={s} key={s.id} meta={<p>第 {s.number} 季</p>} />
@@ -52,7 +52,9 @@ export default async function SeriesPage({
                 <Hidden name="enabled" value={!sub} />
                 <p>
                   {sub
-                    ? "已订阅，新季度确认后将通知你。"
+                    ? sub.baselineReady
+                      ? "已订阅，新季度确认后将通知你。"
+                      : "已订阅，后台正在建立已有季度基线，完成前不会补发历史提醒。"
                     : "订阅这个系列，等待下一个故事。"}
                 </p>
                 <button className={sub ? "" : "primary"}>
