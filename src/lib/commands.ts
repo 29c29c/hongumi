@@ -1,4 +1,5 @@
 import { normalize } from "./rules";
+import { setCollectionStatus } from "./collection-status";
 import { batchItems, attachSeasons } from "./admin-bulk";
 import { requestNovel } from "./novels";
 import { recordActivity } from "./timeline";
@@ -216,6 +217,13 @@ export async function execute(
     return { message: "动态已删除" };
   }
 
+  if (command === "collection.status" || command === "novel.collection.status")
+    return setCollectionStatus(
+      command.startsWith("novel.") ? "novel" : "season",
+      id.parse(data[command.startsWith("novel.") ? "novelId" : "seasonId"]),
+      data.status,
+      user.id,
+    );
   if (command.startsWith("novel.") || command.startsWith("admin.novel."))
     return executeNovel(command, data, user);
   if (command.startsWith("admin.")) {

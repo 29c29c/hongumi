@@ -31,6 +31,7 @@ export default async function Layout({
               <Link href="/">追剧</Link>
               <Link href="/search">发现短剧</Link>
               <Link href="/search?type=novel">小说</Link>
+              <Link href="/rank">排行榜</Link>
               <Link
                 href={
                   user

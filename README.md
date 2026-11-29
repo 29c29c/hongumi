@@ -210,3 +210,16 @@ npm run probe                # 真实搜索、两季完整分集、候选发现�
 新增迁移为 `20261129000300_profile_timeline_admin`。现有安装更新源码后先运行 `npm run db:migrate`，再构建并重启网站与 worker；Compose 启动时沿用原有迁移流程。迁移本身不会删除现有条目或用户记录。
 
 新增 POST 接口：`/api/profile/bio`、`/api/password/change`、`/api/timeline/post`、`/api/timeline/remove`、`/api/admin/catalog/edit`、`/api/admin/catalog/delete`、`/api/admin/catalog/restore`。旧的 `/api/admin/catalog/unblock` 保留兼容，仍仅管理员可用。沿用登录、同源、归属和管理员权限校验。
+
+## 排行榜与发现
+
+导航新增 `/rank` 排行榜，短剧与小说分榜，采用 [BGM 排行榜](https://bgm.tv/anime/browser?sort=rank)的紧凑列表、排名、星级与评分人数布局。所有本站已收录条目均展示，包括零收藏及零评分条目；本榜单使用本站数据，不导入 BGM 的评分或排名。
+
+- 默认按公开评分均分排序，同分先比较评分人数，再比较公开收藏人数，最后按本站收录时间和 ID 稳定排序。无评分条目排在有评分条目之后，显示「暂无评分」。也可切换最热或最新。
+- 最热按公开收藏（补标）人数排序，包含想看／在看／看过／搁置／抛弃等所有状态；小说使用对应阅读状态。私密收藏和私密评分均不进入公开统计。
+- 榜单可悬停展开快捷收藏菜单，也可点击、触屏或键盘操作。只修改本人收藏状态，不覆盖原有评分、评价、隐私或观看／阅读进度。未收藏的条目会创建个人收藏；未登录时显示登录入口。
+- `/search` 和 `/search?type=novel` 默认展示本站最新收录，均支持最新／最热切换，每页 20 条。关键词搜索保留本地匹配条目及上游搜索、导入和管理员恢复入口；上游不可用时本地条目仍可展示。
+
+新增同源登录 POST 接口 `/api/collection/status`（`seasonId, status`）、`/api/novel/collection/status`（`novelId, status`）。忽略客户端提交的用户归属、评分、评价和私密字段，只更改登录用户的状态。
+
+此增量无需新增数据库迁移；更新源码后构建并重启网站服务即可。

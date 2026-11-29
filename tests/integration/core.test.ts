@@ -1,4 +1,5 @@
 import { getTimeline } from "../../src/lib/timeline";
+import { getCatalogue, catalogueOptions } from "../../src/lib/catalogue-list";
 import { saveDetail } from "../../src/lib/catalog";
 import {
   requestNovel,
@@ -36,7 +37,7 @@ import {
 } from "../../src/lib/profile";
 import { deliverMail } from "../../src/lib/mail";
 import { tick } from "../../src/lib/worker";
-import type { User } from "@prisma/client";
+import type { User, Season, Novel } from "@prisma/client";
 if (!process.env.DATABASE_URL?.split("?")[0].endsWith("_test"))
   throw new Error("Integration tests require a dedicated _test database");
 const fixture = (
@@ -2009,5 +2010,320 @@ test("手动批量关联本地与上游作品，支持交换季号，保留用�
   assert.equal(
     (await db.season.findUniqueOrThrow({ where: { id: occupied.id } })).number,
     5,
+  );
+});
+
+test("排行榜包含零收藏条目，最新/热度/评分及分页只统计公开收藏，小说同样适用", async () => {
+  const series = await db.series.create({
+    data: { title: "榜单验证", normalizedTitle: "榜单验证" },
+  });
+  const entries: Season[] = [];
+  for (let i = 0; i < 26; i++)
+    entries.push(
+      await db.season.create({
+        data: {
+          seriesId: series.id,
+          sourceId: `ranking-${i}`,
+          title: `榜单验证-${i}`,
+          createdAt: new Date(Date.UTC(2025, 0, i + 1)),
+        },
+      }),
+    );
+  for (const [userId, rating] of [
+    [a.id, 8],
+    [b.id, 6],
+  ] as const)
+    await db.collection.create({
+      data: { userId, seasonId: entries[0].id, status: "DONE", rating },
+    });
+  await db.collection.create({
+    data: { userId: a.id, seasonId: entries[1].id, status: "WISH", rating: 9 },
+  });
+  await db.collection.create({
+    data: { userId: admin.id, seasonId: entries[2].id, status: "WISH" },
+  });
+  for (const userId of [a.id, b.id])
+    await db.collection.create({
+      data: {
+        userId,
+        seasonId: entries[2].id,
+        status: "DOING",
+        private: true,
+        rating: 10,
+        comment: "绝不出现在榜单的私密短评",
+      },
+    });
+  const latest = await getCatalogue("season", {
+    q: "榜单验证-",
+    sort: "latest",
+    page: 1,
+  });
+  assert.equal(latest.total, 26);
+  assert.equal(latest.rows[0].id, entries[25].id);
+  assert.equal(latest.rows[0].heat, 0);
+  assert.equal(latest.rows[0].score, null);
+  const hot = await getCatalogue("season", {
+    q: "榜单验证-",
+    sort: "hot",
+    page: 1,
+  });
+  assert.equal(hot.rows[0].id, entries[0].id);
+  assert.equal(hot.rows[0].heat, 2);
+  assert.equal(hot.rows[0].score, 7);
+  const ranked = await getCatalogue("season", {
+    q: "榜单验证-",
+    sort: "rating",
+    page: 1,
+  });
+  assert.equal(ranked.rows[0].id, entries[1].id);
+  assert.equal(ranked.rows[0].rank, 1);
+  assert.equal(ranked.rows[0].score, 9);
+  const privateStats = ranked.rows.find((r) => r.id === entries[2].id)!;
+  assert.equal(privateStats.heat, 1);
+  assert.equal(privateStats.votes, 0);
+  assert.equal(privateStats.score, null);
+  assert.equal(privateStats.status, undefined);
+  assert.equal(privateStats.private, false);
+  assert.ok(!JSON.stringify(ranked).includes("绝不出现在榜单"));
+  const mine = await getCatalogue(
+    "season",
+    { q: entries[2].title, sort: "rating", page: 1 },
+    a.id,
+  );
+  assert.equal(mine.rows[0].private, true);
+  assert.equal(mine.rows[0].status, "DOING");
+  assert.equal(mine.rows[0].score, null);
+  const page2 = await getCatalogue("season", {
+    q: "榜单验证-",
+    sort: "rating",
+    page: 999,
+  });
+  assert.equal(page2.page, 2);
+  assert.equal(page2.rows.length, 6);
+  assert.equal(page2.rows[0].rank, 21);
+  assert.ok(!page2.rows.some((r) => ranked.rows.some((p) => p.id === r.id)));
+  assert.deepEqual(catalogueOptions({ sort: "invalid", page: "NaN" }), {
+    sort: "latest",
+    page: 1,
+  });
+  assert.equal(
+    (
+      await getCatalogue("season", {
+        q: "' OR 1=1 --",
+        sort: "latest",
+        page: 1,
+      })
+    ).total,
+    0,
+  );
+  const novels: Novel[] = [];
+  for (let i = 0; i < 3; i++)
+    novels.push(
+      await db.novel.create({
+        data: {
+          sourceId: `ranking-novel-${i}`,
+          title: `小说榜单验证-${i}`,
+          author: "榜单测试作者",
+          createdAt: new Date(Date.UTC(2025, 1, i + 1)),
+        },
+      }),
+    );
+  await db.novelCollection.create({
+    data: { userId: a.id, novelId: novels[0].id, status: "DONE", rating: 8 },
+  });
+  await db.novelCollection.create({
+    data: { userId: b.id, novelId: novels[0].id, status: "WISH" },
+  });
+  await db.novelCollection.create({
+    data: {
+      userId: a.id,
+      novelId: novels[1].id,
+      status: "DOING",
+      rating: 10,
+      private: true,
+    },
+  });
+  const novelHot = await getCatalogue("novel", {
+    q: "小说榜单验证-",
+    sort: "hot",
+    page: 1,
+  });
+  assert.equal(novelHot.rows[0].id, novels[0].id);
+  assert.equal(novelHot.rows[0].heat, 2);
+  assert.equal(novelHot.rows[0].score, 8);
+  assert.equal(
+    (
+      await getCatalogue("novel", {
+        q: "小说榜单验证-",
+        sort: "latest",
+        page: 1,
+      })
+    ).rows[0].id,
+    novels[2].id,
+  );
+  assert.equal(
+    (
+      await getCatalogue("novel", {
+        q: "榜单测试作者",
+        sort: "rating",
+        page: 1,
+      })
+    ).total,
+    3,
+  );
+  assert.equal(novelHot.rows.find((r) => r.id === novels[1].id)!.score, null);
+});
+
+test("快捷收藏仅更改本人状态，保留评分评价隐私及进度，新建/重复标记不推算进度", async () => {
+  const series = await db.series.create({
+    data: { title: "快捷验证", normalizedTitle: "快捷验证" },
+  });
+  const season = await db.season.create({
+    data: {
+      sourceId: "quick-season",
+      seriesId: series.id,
+      title: "快捷验证剧",
+      episodes: { create: { sourceId: "quick-episode", number: 1 } },
+    },
+  });
+  const ep = await db.episode.findFirstOrThrow({
+    where: { seasonId: season.id },
+  });
+  await execute(
+    "collection",
+    {
+      seasonId: season.id,
+      status: "WISH",
+      rating: 9,
+      comment: "快捷保留短评",
+      private: true,
+    },
+    a,
+  );
+  await execute("progress", { episodeId: ep.id, watched: true }, a);
+  await execute(
+    "review",
+    { seasonId: season.id, title: "快捷保留长评", body: "正文" },
+    a,
+  );
+  await execute(
+    "collection.status",
+    {
+      seasonId: season.id,
+      status: "DOING",
+      rating: 1,
+      private: false,
+      comment: "伪造覆盖",
+      userId: b.id,
+    },
+    a,
+  );
+  const mine = await db.collection.findUniqueOrThrow({
+    where: { userId_seasonId: { userId: a.id, seasonId: season.id } },
+  });
+  assert.equal(mine.status, "DOING");
+  assert.equal(mine.rating, 9);
+  assert.equal(mine.comment, "快捷保留短评");
+  assert.equal(mine.private, true);
+  assert.equal(
+    await db.collection.count({ where: { userId: b.id, seasonId: season.id } }),
+    0,
+  );
+  assert.equal(
+    (
+      await db.progress.findUniqueOrThrow({
+        where: { userId_episodeId: { userId: a.id, episodeId: ep.id } },
+      })
+    ).watched,
+    true,
+  );
+  assert.equal(
+    await db.review.count({ where: { userId: a.id, seasonId: season.id } }),
+    1,
+  );
+  assert.equal(
+    (
+      await db.timelineEvent.findFirstOrThrow({
+        where: { userId: a.id, seasonId: season.id },
+        orderBy: { createdAt: "desc" },
+      })
+    ).private,
+    true,
+  );
+  await assert.rejects(
+    () =>
+      execute(
+        "collection.status",
+        { seasonId: season.id, status: "DOING" },
+        null,
+      ),
+    /登录/,
+  );
+  await assert.rejects(() =>
+    execute("collection.status", { seasonId: season.id, status: "invalid" }, a),
+  );
+  await execute(
+    "collection.status",
+    { seasonId: season.id, status: "DONE" },
+    b,
+  );
+  assert.equal(
+    await db.progress.count({
+      where: { userId: b.id, episode: { seasonId: season.id } },
+    }),
+    0,
+  );
+  const before = await db.timelineEvent.count({
+    where: { userId: b.id, seasonId: season.id },
+  });
+  await execute(
+    "collection.status",
+    { seasonId: season.id, status: "DONE" },
+    b,
+  );
+  assert.equal(
+    await db.timelineEvent.count({
+      where: { userId: b.id, seasonId: season.id },
+    }),
+    before,
+  );
+  const novel = await db.novel.create({
+    data: { sourceId: "quick-novel", title: "快捷验证小说" },
+  });
+  await execute(
+    "novel.collection",
+    {
+      novelId: novel.id,
+      status: "WISH",
+      rating: 7,
+      private: true,
+      comment: "小说私密保留评价",
+    },
+    a,
+  );
+  await execute(
+    "novel.collection.status",
+    { novelId: novel.id, status: "DONE", userId: b.id, private: false },
+    a,
+  );
+  const nc = await db.novelCollection.findUniqueOrThrow({
+    where: { userId_novelId: { userId: a.id, novelId: novel.id } },
+  });
+  assert.equal(nc.status, "DONE");
+  assert.equal(nc.rating, 7);
+  assert.equal(nc.private, true);
+  assert.equal(nc.comment, "小说私密保留评价");
+  await execute(
+    "novel.collection.status",
+    { novelId: novel.id, status: "DOING" },
+    b,
+  );
+  assert.equal(
+    (
+      await db.novelCollection.findUniqueOrThrow({
+        where: { userId_novelId: { userId: b.id, novelId: novel.id } },
+      })
+    ).private,
+    false,
   );
 });
