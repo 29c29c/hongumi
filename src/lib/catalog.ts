@@ -7,10 +7,11 @@ import {
   detailSource,
   seasonCandidates,
   searchSourcePage,
+  sourceIdentity,
   type SourceDetail,
   type SourceSeason,
 } from "./upstream";
-import { matchSeason, normalize, parseSeason } from "./rules";
+import { matchRelation, normalize, parseSeason, relationBase } from "./rules";
 export async function lockSeries(tx: Tx, id: string) {
   await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`series:${id}`}))::text`;
 }
@@ -24,6 +25,11 @@ export async function saveDetail(
     where: { sourceId: detail.sourceId },
   });
   const parsed = parseSeason(detail.title);
+  if (detail.identity) {
+    parsed.base = relationBase(detail.title);
+    parsed.number = detail.identity.index;
+    parsed.explicit = true;
+  }
   if (!seriesId) seriesId = previous?.seriesId;
   if (!seriesId && normalize(detail.producer)) {
     await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`series-base:${normalize(parsed.base)}`}))::text`;
@@ -72,7 +78,8 @@ export async function saveDetail(
       update: ep,
     });
   }
-  if (fanqieId.safeParse(detail.sourceId).success) await enqueueCatalog(tx, "original", detail.sourceId);
+  if (fanqieId.safeParse(detail.sourceId).success)
+    await enqueueCatalog(tx, "original", detail.sourceId);
   return tx.season.update({
     where: { id: season.id },
     data: {
@@ -93,7 +100,11 @@ export async function saveDetail(
     },
   });
 }
-export async function importSeason(sourceId: string, query?: string, options: { discover?: boolean } = {}) {
+export async function importSeason(
+  sourceId: string,
+  query?: string,
+  options: { discover?: boolean } = {},
+) {
   try {
     const detail = await detailSource(sourceId);
     const search = await searchSourcePage(query || detail.title);
@@ -114,8 +125,11 @@ export async function importSeason(sourceId: string, query?: string, options: { 
     // Discovery is part of importing, not contingent on a subscription. A source
     // failure must not roll back the imported entry or existing personal records.
     if (options.discover !== false) {
-      try { await discoverSeries(season.seriesId); }
-      catch { /* persisted on Series.syncError */ }
+      try {
+        await discoverSeries(season.seriesId);
+      } catch {
+        /* persisted on Series.syncError */
+      }
     }
     return season;
   } catch (e) {
@@ -167,6 +181,11 @@ export async function discoverSeries(seriesId: string) {
   const first = series.seasons[0];
   if (!first) throw new Error("系列没有可查询的季条目");
   try {
+    const identity = await sourceIdentity(first.sourceId);
+    if (identity) {
+      first.number = identity.index;
+      series.title = relationBase(first.title);
+    }
     const candidates = await seasonCandidates(
       {
         sourceId: first.sourceId,
@@ -181,7 +200,9 @@ export async function discoverSeries(seriesId: string) {
     // Fetch full detail before entering the transaction; do not announce incomplete entries.
     const details = new Map<string, SourceDetail>();
     for (const c of candidates) {
-      const match = matchSeason(
+      const match = matchRelation(
+        identity,
+        c.identity,
         series,
         c,
         series.seasons.map((s) => s.number),
@@ -203,6 +224,23 @@ export async function discoverSeries(seriesId: string) {
     await db.$transaction(
       async (tx) => {
         await lockSeries(tx, seriesId);
+        if (identity) {
+          await tx.season.update({
+            where: { id: first.id },
+            data: {
+              number: identity.index,
+              explicitNumber: true,
+              metadata: { ...(first.metadata as object), identity },
+            },
+          });
+          await tx.series.update({
+            where: { id: seriesId },
+            data: {
+              title: series.title,
+              normalizedTitle: normalize(series.title),
+            },
+          });
+        }
         const seasons = await tx.season.findMany({ where: { seriesId } });
         for (const c of candidates) {
           if (seasons.some((s) => s.sourceId === c.sourceId)) continue;
@@ -213,7 +251,9 @@ export async function discoverSeries(seriesId: string) {
           const existingSeason = await tx.season.findUnique({
             where: { sourceId: c.sourceId },
           });
-          const match = matchSeason(
+          const match = matchRelation(
+            identity,
+            c.identity,
             series,
             details.get(c.sourceId) || c,
             seasons.map((s) => s.number),
@@ -225,7 +265,7 @@ export async function discoverSeries(seriesId: string) {
               sourceId: c.sourceId,
               title: c.title,
               producer: c.producer,
-              number: parseSeason(c.title).number,
+              number: c.identity?.index || parseSeason(c.title).number,
               reason: match.reason,
               data: c as unknown as Prisma.InputJsonValue,
             },
@@ -234,13 +274,21 @@ export async function discoverSeries(seriesId: string) {
           if (
             match.auto &&
             details.has(c.sourceId) &&
-            (!existingSeason || existingSeason.seriesId === seriesId)
+            (!existingSeason ||
+              existingSeason.seriesId === seriesId ||
+              (identity &&
+                c.identity?.albumId === identity.albumId &&
+                (await tx.season.count({
+                  where: { seriesId: existingSeason.seriesId },
+                })) === 1))
           ) {
             const season = await saveDetail(
               tx,
               details.get(c.sourceId)!,
               seriesId,
             );
+            if (existingSeason && existingSeason.seriesId !== seriesId)
+              await transferEmptySeries(tx, existingSeason.seriesId, seriesId);
             seasons.push(season);
             await tx.seasonCandidate.update({
               where: { id: candidate.id },

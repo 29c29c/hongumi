@@ -28,6 +28,12 @@ if (head.stdout.trim() !== commit)
   throw new Error(
     "本地红果源码版本与固定版本不一致，请保留自己的修改后手动处理 .local/hongguo",
   );
+const extension = spawnSync(
+  process.execPath,
+  ["upstream/enable-relations.cjs", directory],
+  { stdio: "inherit" },
+);
+if (extension.status !== 0) throw new Error("无法启用官方系列身份接口");
 const path = `${directory}/server/config/config.json`;
 const config = JSON.parse(readFileSync(path, "utf8"));
 config.api.host = "127.0.0.1";

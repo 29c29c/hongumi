@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   matchSeason,
+  matchRelation,
+  relationBase,
   parseSeason,
   scheduleSlot,
   mayRead,
@@ -57,4 +59,60 @@ test("超过 JS 安全整数的源 ID 保持字符串，拒绝数值 ID", () => 
   assert.throws(() =>
     sourceItem({ series_id: 7481108346636864536, title: "故事" }),
   );
+});
+
+test("官方关系优先于标题和制作方；合集冲突禁止算法覆盖", () => {
+  const current = {
+    albumId: "7677557056676580376",
+    index: 2,
+    contentType: "1004",
+    aiType: "1",
+  };
+  const same = { ...current, index: 3 },
+    other = { ...same, albumId: "7657044058396691480" };
+  assert.equal(
+    matchRelation(
+      current,
+      same,
+      { title: "旧标题", producer: "甲" },
+      { title: "新标题3", producer: "乙" },
+      [2],
+    ).auto,
+    true,
+  );
+  assert.equal(
+    matchRelation(
+      current,
+      other,
+      { title: "故事", producer: "甲" },
+      { title: "故事第三季", producer: "甲" },
+      [2],
+    ).auto,
+    false,
+  );
+  assert.equal(
+    matchRelation(
+      current,
+      same,
+      { title: "故事", producer: "甲" },
+      { title: "故事3", producer: "甲" },
+      [3],
+    ).auto,
+    false,
+  );
+  assert.equal(
+    matchRelation(
+      undefined,
+      undefined,
+      { title: "故事", producer: "甲" },
+      { title: "故事第二季", producer: "甲" },
+      [1],
+    ).auto,
+    true,
+  );
+  assert.equal(
+    relationBase("情起屋檐下：八年后的女儿来催婚2"),
+    "情起屋檐下:八年后的女儿来催婚",
+  );
+  assert.equal(relationBase("故事2025"), "故事2025");
 });

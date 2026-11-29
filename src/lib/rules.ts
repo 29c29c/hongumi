@@ -81,3 +81,44 @@ export function mayRead(
 ) {
   return !isPrivate || ownerId === viewerId;
 }
+
+export type OfficialIdentity = {
+  albumId: string;
+  index: number;
+  contentType: string;
+  aiType: string;
+};
+export function relationBase(title: string) {
+  const parsed = parseSeason(title);
+  return parsed.explicit
+    ? parsed.base
+    : parsed.base.replace(/(?<!\d)([2-9]|[1-9]\d)$/, "").trim();
+}
+export function matchRelation(
+  current: OfficialIdentity | undefined,
+  candidateIdentity: OfficialIdentity | undefined,
+  series: { title: string; producer: string },
+  candidate: { title: string; producer: string },
+  occupied: number[],
+) {
+  if (current && candidateIdentity) {
+    if (current.albumId !== candidateIdentity.albumId)
+      return { auto: false, reason: "官方合集 ID 不同" };
+    if (
+      (current.contentType &&
+        candidateIdentity.contentType &&
+        current.contentType !== candidateIdentity.contentType) ||
+      (current.aiType &&
+        candidateIdentity.aiType &&
+        current.aiType !== candidateIdentity.aiType)
+    )
+      return { auto: false, reason: "官方内容类型不同" };
+    if (occupied.includes(candidateIdentity.index))
+      return { auto: false, reason: "官方季度编号冲突" };
+    return {
+      auto: true,
+      reason: "官方 related_album_id 和 season_index 已确认",
+    };
+  }
+  return matchSeason(series, candidate, occupied);
+}

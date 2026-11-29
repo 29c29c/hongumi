@@ -1,6 +1,12 @@
 import { z } from "zod";
-import { parseSeason, normalize } from "./rules";
+import {
+  parseSeason,
+  normalize,
+  relationBase,
+  type OfficialIdentity,
+} from "./rules";
 export type SourceSeason = {
+  identity?: OfficialIdentity;
   sourceId: string;
   title: string;
   producer: string;
@@ -118,12 +124,15 @@ export async function detailSource(id: string): Promise<SourceDetail> {
     throw new Error(
       `分集不完整或编号重复：返回 ${episodes.length} 集 / 标称 ${item.episodeCount} 集`,
     );
+  const identity = await sourceIdentity(id);
   return {
     ...item,
+    identity,
     episodeCount: item.episodeCount || episodes.length,
     episodes,
     status: string(meta.status),
     metadata: {
+      identity,
       tags: meta.tags,
       category: meta.category,
       celebrities: meta.celebrities,
@@ -146,7 +155,7 @@ export async function seasonCandidates(
   knownNumbers: number[] = [],
 ) {
   const parsed = parseSeason(item.title);
-  const base = parsed.base
+  const base = relationBase(item.title)
     .normalize("NFKC")
     .replace(/[\p{P}\p{S}]/gu, "")
     .trim();
@@ -164,6 +173,9 @@ export async function seasonCandidates(
       `${base}第${chineseSeason(next)}季`,
       `${base}第${next}季`,
       `${base}第${chineseSeason(next)}部`,
+      ...(base.includes(":")
+        ? [base.split(":")[0], base.slice(base.indexOf(":") + 1)]
+        : []),
     ].map((q) => searchSourcePage(q)),
   ]);
   if (!Array.isArray(related.seasons))
@@ -201,14 +213,22 @@ export async function seasonCandidates(
     page.items.forEach(include);
     if (map.size === size) break;
   }
-  return [...map.values()];
+  // Official identities decide membership before the title fallback.
+  const candidates = [...map.values()];
+  for (let i = 0; i < candidates.length; i += 4)
+    await Promise.all(
+      candidates.slice(i, i + 4).map(async (c) => {
+        c.identity = await sourceIdentity(c.sourceId);
+      }),
+    );
+  return candidates;
 }
 export async function searchSource(q: string, offset = 0) {
   const page = await searchSourcePage(q, offset);
   if (offset !== 0) return { ...page, warning: "" };
-  const queryBase = normalize(parseSeason(q).base);
+  const queryBase = normalize(relationBase(q));
   const anchor = page.items.find(
-    (x) => normalize(parseSeason(x.title).base) === queryBase,
+    (x) => normalize(relationBase(x.title)) === queryBase,
   );
   if (!anchor) return { ...page, warning: "" };
   try {
@@ -216,8 +236,8 @@ export async function searchSource(q: string, offset = 0) {
     const items = new Map(page.items.map((x) => [x.sourceId, x]));
     candidates.forEach((x) => items.set(x.sourceId, x));
     const exact = (x: SourceSeason) =>
-      normalize(parseSeason(x.title).base) ===
-      normalize(parseSeason(anchor.title).base);
+      normalize(relationBase(x.title)) ===
+      normalize(relationBase(anchor.title));
     return {
       ...page,
       items: [...items.values()].sort(
@@ -235,4 +255,50 @@ export async function searchSource(q: string, offset = 0) {
       warning: `搜索结果已返回，但补查其他季度失败：${e instanceof Error ? e.message : "请求失败"}`,
     };
   }
+}
+
+const identityCache = new Map<
+  string,
+  { expires: number; value: OfficialIdentity | undefined }
+>();
+export async function sourceIdentity(
+  id: string,
+): Promise<OfficialIdentity | undefined> {
+  const key = `${process.env.HONGGUO_URL}:${id}`,
+    cached = identityCache.get(key);
+  if (cached && cached.expires > Date.now()) return cached.value;
+  let value: OfficialIdentity | undefined;
+  try {
+    const d = await request("/season-identity", { series_id: id });
+    const enabled = d.is_multi_season;
+    if (
+      d.series_id === id &&
+      (enabled === undefined ||
+        enabled === true ||
+        enabled === 1 ||
+        enabled === "1" ||
+        enabled === "true") &&
+      typeof d.related_album_id === "string" &&
+      /^\d{8,24}$/.test(d.related_album_id) &&
+      Number.isInteger(d.season_index) &&
+      Number(d.season_index) > 0 &&
+      Number(d.season_index) <= 99
+    ) {
+      value = {
+        albumId: d.related_album_id,
+        index: Number(d.season_index),
+        contentType: string(d.content_type),
+        aiType: string(d.ai_usage_type),
+      };
+    }
+  } catch {
+    /* Older/unavailable source: use the conservative algorithm instead. */
+  }
+  if (identityCache.size >= 256)
+    identityCache.delete(identityCache.keys().next().value!);
+  identityCache.set(key, {
+    value,
+    expires: Date.now() + (value ? 300000 : 15000),
+  });
+  return value;
 }
