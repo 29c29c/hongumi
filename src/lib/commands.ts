@@ -1,4 +1,5 @@
 import { normalize } from "./rules";
+import { batchItems, attachSeasons } from "./admin-bulk";
 import { requestNovel } from "./novels";
 import { recordActivity } from "./timeline";
 import { deleteCatalog } from "./catalog-management";
@@ -219,6 +220,41 @@ export async function execute(
     return executeNovel(command, data, user);
   if (command.startsWith("admin.")) {
     if (user.role !== "ADMIN") throw new Error("需要管理员权限");
+    if (command === "admin.candidates.bulk") {
+      const items = batchItems.parse(data.items);
+      const decision = z.enum(["reject", "approve"]).parse(data.decision);
+      const ids = [...new Set(items.map((i) => i.id))];
+      if (decision === "reject") {
+        const result = await db.seasonCandidate.updateMany({
+          where: { id: { in: ids }, status: "PENDING" },
+          data: { status: "REJECTED" },
+        });
+        return {
+          message: `已拒绝 ${result.count} 项；${ids.length - result.count} 项已处理或不存在。拒绝后不再重复提交。`,
+        };
+      }
+      let count = 0;
+      const failures: string[] = [];
+      for (const candidateId of ids) {
+        try {
+          await approveCandidate(
+            candidateId,
+            items.find((i) => i.id === candidateId)!.number,
+          );
+          count++;
+        } catch (e) {
+          failures.push(`${candidateId}：${publicError(e)}`);
+        }
+      }
+      return {
+        message: `已通过 ${count} 项，失败 ${failures.length} 项。${failures.join("；")}`,
+      };
+    }
+    if (command === "admin.series.attach")
+      return attachSeasons(
+        id.parse(data.seriesId),
+        batchItems.parse(data.items),
+      );
     if (command === "admin.catalog.delete")
       return deleteCatalog(
         z.enum(["season", "series", "novel"]).parse(data.kind),

@@ -1,5 +1,15 @@
 # 验证记录
 
+## 后台折叠与批量管理增量（2026-11-29）
+
+`npm run test:integration` 31/31、`npm run build`、`npm run typecheck`、`git diff --check` 通过。新增集成覆盖仅管理员可批量操作、空选择拒绝、选择性拒绝及重复请求、批量通过部分失败反馈、手动关联本地及上游条目、完整分集入库、季号交换、冲突及上游失败不部分修改、删除屏蔽不能绕过、收藏/评分/短长评/进度保留、旧系列订阅迁移、不补发通知。
+
+已有 Playwright Chromium（Browser plugin not available）在独立 `hongumi_test` 数据库完成 1280×900 / 390×844 验收：8 个功能区初始全部折叠，独立点击展开/收起、键盘 Enter 展开；搜索及类型切换保留当前区展开；内部已删除列表默认收起。后台实际勾选两项一键拒绝，未勾选项保留；再勾选一项批量通过，核对数据库状态。选择系列、输入关键词，同时展示两个本地条目与一个测试源条目，全选、取消确认、再提交；核对三个作品及完整分集入库，个人评价保留，刷新关联状态持久化。页面非空，无框架覆盖层、页面/控制台错误或手机横向溢出。
+
+浏览器上游数据为端口 18080 的明确 fixture，仅用于测试；没有将其当作真实红果接口验证。页面测试不操作主库或线上数据；无需新增数据库迁移，未部署线上服务。
+
+截图在此前同一仓库外目录：`hongumi-admin-collapsed-desktop.png`、`hongumi-admin-collapsed-mobile.png`、`hongumi-admin-expanded-mobile.png`、`hongumi-admin-series-select-desktop.png`、`hongumi-admin-series-select-mobile.png`、`hongumi-admin-candidates-mobile.png`。
+
 ## 管理员恢复收录增量（2026-11-29）
 
 `npm run test:integration` 29/29、`npm run build`、`npm run typecheck`、`git diff --check` 通过。新增覆盖短剧删除后仅管理员恢复、普通用户伪造恢复参数仍被拒绝、上游失败保留屏蔽、恢复时发现后续季度、不恢复收藏或订阅、不生成恢复历史通知，以及小说恢复后任务重新排队。

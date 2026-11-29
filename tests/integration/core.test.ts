@@ -1723,3 +1723,291 @@ test("管理员删除小说级联清理阅读记录、改编关系与任务，�
   assert.ok(await db.season.findUnique({ where: { id: season.id } }));
   await assert.rejects(() => requestNovel(novel.sourceId), /管理员删除/);
 });
+
+test("候选批量拒绝只处理勾选项，批量通过保留失败候选并报告结果", async () => {
+  available = [fixture(61, "批量审核第1季"), fixture(62, "批量审核第2季")];
+  identityFixtures = undefined;
+  regressionSearch = false;
+  sourceFail = false;
+  const series = await db.series.create({
+    data: { title: "批量审核", normalizedTitle: "批量审核" },
+  });
+  const candidates = await Promise.all(
+    [61, 62, 999].map((n, i) =>
+      db.seasonCandidate.create({
+        data: {
+          seriesId: series.id,
+          sourceId: `test-season-${n}`,
+          title: `批量候选${n}`,
+          data: {},
+          number: i + 1,
+          reason: "测试",
+        },
+      }),
+    ),
+  );
+  const selected = [
+    { id: candidates[0].id, number: 1 },
+    { id: candidates[2].id, number: 3 },
+  ];
+  await assert.rejects(
+    () =>
+      execute(
+        "admin.candidates.bulk",
+        { decision: "reject", items: selected },
+        a,
+      ),
+    /管理员/,
+  );
+  await assert.rejects(() =>
+    execute("admin.candidates.bulk", { decision: "reject", items: [] }, admin),
+  );
+  const approved = await execute(
+    "admin.candidates.bulk",
+    { decision: "approve", items: JSON.stringify(selected) },
+    admin,
+  );
+  assert.match(approved.message!, /已通过 1 项，失败 1 项/);
+  assert.equal(
+    (
+      await db.seasonCandidate.findUniqueOrThrow({
+        where: { id: candidates[0].id },
+      })
+    ).status,
+    "APPROVED",
+  );
+  assert.equal(
+    (
+      await db.seasonCandidate.findUniqueOrThrow({
+        where: { id: candidates[2].id },
+      })
+    ).status,
+    "PENDING",
+  );
+  const rejected = await execute(
+    "admin.candidates.bulk",
+    { decision: "reject", items: [{ id: candidates[2].id, number: 3 }] },
+    admin,
+  );
+  assert.match(rejected.message!, /已拒绝 1 项/);
+  assert.equal(
+    (
+      await db.seasonCandidate.findUniqueOrThrow({
+        where: { id: candidates[1].id },
+      })
+    ).status,
+    "PENDING",
+  );
+  const again = await execute(
+    "admin.candidates.bulk",
+    { decision: "reject", items: [{ id: candidates[2].id, number: 3 }] },
+    admin,
+  );
+  assert.match(again.message!, /已拒绝 0 项/);
+});
+
+test("手动批量关联本地与上游作品，支持交换季号，保留用户记录且冲突/失败不部分提交", async () => {
+  available = [fixture(71, "手选作品第3季")];
+  const target = await db.series.create({
+    data: { title: "手选目标系列", normalizedTitle: "手选目标系列" },
+  });
+  const old = await db.series.create({
+    data: { title: "手选旧系列", normalizedTitle: "手选旧系列" },
+  });
+  const first = await db.season.create({
+    data: {
+      seriesId: old.id,
+      sourceId: "manual-first",
+      title: "手选作品一",
+      number: 1,
+      episodes: { create: { sourceId: "manual-ep", number: 1 } },
+    },
+  });
+  const second = await db.season.create({
+    data: {
+      seriesId: old.id,
+      sourceId: "manual-second",
+      title: "手选作品二",
+      number: 2,
+    },
+  });
+  const occupied = await db.season.create({
+    data: {
+      seriesId: target.id,
+      sourceId: "manual-occupied",
+      title: "已占季号",
+      number: 5,
+    },
+  });
+  const ep = await db.episode.findFirstOrThrow({
+    where: { seasonId: first.id },
+  });
+  await execute(
+    "collection",
+    { seasonId: first.id, status: "DOING", rating: 8, comment: "保留短评" },
+    a,
+  );
+  await execute("progress", { episodeId: ep.id, watched: true }, a);
+  await execute(
+    "review",
+    { seasonId: first.id, title: "保留长评", body: "正文" },
+    a,
+  );
+  await db.subscription.create({
+    data: { userId: a.id, seriesId: old.id, baselineIds: [first.sourceId] },
+  });
+  const pending = await db.seasonCandidate.create({
+    data: {
+      seriesId: target.id,
+      sourceId: first.sourceId,
+      title: first.title,
+      data: {},
+      reason: "测试",
+    },
+  });
+  const items = [
+    { id: first.sourceId, number: 1 },
+    { id: second.sourceId, number: 2 },
+    { id: available[0].series_id, number: 3 },
+  ];
+  await assert.rejects(
+    () => execute("admin.series.attach", { seriesId: target.id, items }, a),
+    /管理员/,
+  );
+  await assert.rejects(
+    () =>
+      execute(
+        "admin.series.attach",
+        { seriesId: target.id, items: [{ id: first.sourceId, number: 5 }] },
+        admin,
+      ),
+    /占用/,
+  );
+  assert.equal(
+    (await db.season.findUniqueOrThrow({ where: { id: first.id } })).seriesId,
+    old.id,
+  );
+  await assert.rejects(
+    () =>
+      execute(
+        "admin.series.attach",
+        {
+          seriesId: target.id,
+          items: [
+            { id: first.sourceId, number: 1 },
+            { id: second.sourceId, number: 1 },
+          ],
+        },
+        admin,
+      ),
+    /不能重复/,
+  );
+  await assert.rejects(
+    () =>
+      execute(
+        "admin.series.attach",
+        {
+          seriesId: target.id,
+          items: [
+            { id: first.sourceId, number: 1 },
+            { id: "upstream-missing", number: 4 },
+          ],
+        },
+        admin,
+      ),
+    /暂不可用/,
+  );
+  assert.equal(
+    (await db.season.findUniqueOrThrow({ where: { id: first.id } })).seriesId,
+    old.id,
+  );
+  const blocked = await db.catalogBlock.create({
+    data: { kind: "season", sourceId: "manual-blocked", title: "已删作品" },
+  });
+  await assert.rejects(
+    () =>
+      execute(
+        "admin.series.attach",
+        { seriesId: target.id, items: [{ id: blocked.sourceId, number: 4 }] },
+        admin,
+      ),
+    /管理员删除/,
+  );
+  const result = await execute(
+    "admin.series.attach",
+    { seriesId: target.id, items: JSON.stringify(items) },
+    admin,
+  );
+  assert.match(result.message!, /已将 3 部作品关联/);
+  for (const item of items) {
+    const s = await db.season.findUniqueOrThrow({
+      where: { sourceId: item.id },
+    });
+    assert.equal(s.seriesId, target.id);
+    assert.equal(s.number, item.number);
+  }
+  assert.equal(
+    await db.episode.count({
+      where: { season: { sourceId: available[0].series_id } },
+    }),
+    3,
+  );
+  assert.equal(
+    (
+      await db.collection.findUniqueOrThrow({
+        where: { userId_seasonId: { userId: a.id, seasonId: first.id } },
+      })
+    ).comment,
+    "保留短评",
+  );
+  assert.ok(
+    (
+      await db.progress.findUniqueOrThrow({
+        where: { userId_episodeId: { userId: a.id, episodeId: ep.id } },
+      })
+    ).watched,
+  );
+  assert.equal(
+    await db.review.count({ where: { seasonId: first.id, userId: a.id } }),
+    1,
+  );
+  assert.equal(
+    (await db.series.findUniqueOrThrow({ where: { id: old.id } })).mergedIntoId,
+    target.id,
+  );
+  assert.ok(
+    await db.subscription.findUnique({
+      where: { userId_seriesId: { userId: a.id, seriesId: target.id } },
+    }),
+  );
+  assert.equal(
+    await db.notification.count({
+      where: { seasonId: { in: [first.id, second.id] } },
+    }),
+    0,
+  );
+  assert.equal(
+    (await db.seasonCandidate.findUniqueOrThrow({ where: { id: pending.id } }))
+      .status,
+    "APPROVED",
+  );
+  await execute(
+    "admin.series.attach",
+    {
+      seriesId: target.id,
+      items: [
+        { id: first.sourceId, number: 2 },
+        { id: second.sourceId, number: 1 },
+      ],
+    },
+    admin,
+  );
+  assert.equal(
+    (await db.season.findUniqueOrThrow({ where: { id: first.id } })).number,
+    2,
+  );
+  assert.equal(
+    (await db.season.findUniqueOrThrow({ where: { id: occupied.id } })).number,
+    5,
+  );
+});

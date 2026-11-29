@@ -1,10 +1,13 @@
+import CandidateReview from "@/components/candidate-review";
+import SeriesManager from "@/components/series-manager";
 import CatalogEntries from "@/components/catalog-entries";
 import CatalogAdmin from "@/components/catalog-admin";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { currentUser } from "@/lib/auth";
 import { db } from "@/lib/db";
-import { Section, Time } from "@/components/ui";
+import { Time } from "@/components/ui";
+import AdminSection from "@/components/admin-section";
 import { Form, Hidden } from "@/components/form";
 export default async function Admin({
   searchParams,
@@ -13,16 +16,21 @@ export default async function Admin({
     catalog?: string;
     catalogQ?: string;
     catalogPage?: string;
+    panel?: string;
+    targetSeries?: string;
+    seriesQ?: string;
+    seriesOffset?: string;
   }>;
 }) {
   const u = await currentUser();
   if (u?.role !== "ADMIN") notFound();
+  const input = await searchParams;
   const [candidates, series, seasons, mail, jobs] = await Promise.all([
     db.seasonCandidate.findMany({
       where: { status: "PENDING" },
       include: { series: true },
       orderBy: { createdAt: "asc" },
-      take: 100,
+      take: 50,
     }),
     db.series.findMany({
       where: { mergedIntoId: null },
@@ -45,92 +53,71 @@ export default async function Admin({
       </div>
       <div className="two-columns">
         <main>
-          <CatalogEntries input={await searchParams} />
+          <CatalogEntries input={input} />
           <CatalogAdmin />
-          <Section title={`待审核季度 · ${candidates.length}`}>
-            {!candidates.length ? (
-              <p className="muted">暂无待审核候选。</p>
-            ) : null}
-            {candidates.map((c) => (
-              <article className="candidate-row" key={c.id}>
-                <h3>{c.title}</h3>
-                <p>
-                  拟关联至{" "}
-                  <Link href={`/series/${c.seriesId}`}>{c.series.title}</Link> /
-                  制作方：{c.producer || "暂无"}
-                </p>
-                <p className="muted">
-                  {c.reason} · 来源 ID：{c.sourceId}
-                </p>
-                <div className="button-row">
-                  <Form
-                    command="admin.approve"
-                    confirm="确定这是同系列的季度？确认后可能通知现有订阅者。"
-                  >
-                    <Hidden name="id" value={c.id} />
-                    <label>
-                      季度编号
-                      <input
-                        type="number"
-                        name="number"
-                        min={1}
-                        max={99}
-                        defaultValue={c.number}
-                        required
-                      />
-                    </label>
-                    <button className="primary">确认关联</button>
-                  </Form>
-                  <Form command="admin.reject">
-                    <Hidden name="id" value={c.id} />
-                    <button>拒绝</button>
-                  </Form>
-                </div>
-              </article>
-            ))}
-          </Section>
-          <Section title="纠正季度关联">
-            <Form command="admin.move">
-              <label>
-                季条目
-                <select name="seasonId" required>
-                  {seasons.map((s) => (
-                    <option value={s.id} key={s.id}>
-                      {s.title}（第 {s.number} 季）
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <div className="form-columns">
+          <AdminSection title={`待审核季度 · ${candidates.length}`}>
+            <CandidateReview
+              candidates={candidates.map((c) => ({
+                id: c.id,
+                title: c.title,
+                seriesId: c.seriesId,
+                seriesTitle: c.series.title,
+                producer: c.producer,
+                reason: c.reason,
+                sourceId: c.sourceId,
+                number: c.number ?? 1,
+              }))}
+            />
+          </AdminSection>
+          <AdminSection title="纠正季度关联" open={input.panel === "series"}>
+            <SeriesManager
+              series={series.map((s) => ({ id: s.id, title: s.title }))}
+              input={input}
+            />
+            <details className="admin-single-move">
+              <summary>单独调整一个已收录季度</summary>
+              <Form command="admin.move">
                 <label>
-                  目标系列
-                  <select name="seriesId" required>
-                    {series.map((s) => (
+                  季条目
+                  <select name="seasonId" required>
+                    {seasons.map((s) => (
                       <option value={s.id} key={s.id}>
-                        {s.title}
+                        {s.title}（第 {s.number} 季）
                       </option>
                     ))}
                   </select>
                 </label>
-                <label>
-                  季度编号
-                  <input
-                    type="number"
-                    name="number"
-                    min={1}
-                    max={99}
-                    defaultValue={1}
-                    required
-                  />
-                </label>
-              </div>
-              <p className="muted">
-                纠错保留个人记录，不补发提醒。先审核候选，再在这里修正编号。
-              </p>
-              <button>保存关联与编号</button>
-            </Form>
-          </Section>
-          <Section title="系列同步状态">
+                <div className="form-columns">
+                  <label>
+                    目标系列
+                    <select name="seriesId" required>
+                      {series.map((s) => (
+                        <option value={s.id} key={s.id}>
+                          {s.title}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    季度编号
+                    <input
+                      type="number"
+                      name="number"
+                      min={1}
+                      max={99}
+                      defaultValue={1}
+                      required
+                    />
+                  </label>
+                </div>
+                <p className="muted">
+                  纠错保留个人记录，不补发提醒。先审核候选，再在这里修正编号。
+                </p>
+                <button>保存关联与编号</button>
+              </Form>
+            </details>
+          </AdminSection>
+          <AdminSection title="系列同步状态">
             {series.map((s) => (
               <article className="admin-series" key={s.id}>
                 <Link href={`/series/${s.id}`}>{s.title}</Link>
@@ -144,10 +131,10 @@ export default async function Admin({
                 {s.syncError ? <p className="error">{s.syncError}</p> : null}
               </article>
             ))}
-          </Section>
+          </AdminSection>
         </main>
         <aside>
-          <Section title="生成邀请码">
+          <AdminSection title="生成邀请码">
             <Form command="admin.invite">
               <label>
                 可用次数
@@ -161,8 +148,8 @@ export default async function Admin({
               </label>
               <button className="primary">生成 7 天有效邀请码</button>
             </Form>
-          </Section>
-          <Section title="邮件队列">
+          </AdminSection>
+          <AdminSection title="邮件队列">
             {!mail.length ? (
               <p className="muted">没有待发送或失败的邮件。</p>
             ) : null}
@@ -188,8 +175,8 @@ export default async function Admin({
                 ) : null}
               </div>
             ))}
-          </Section>
-          <Section title="任务记录">
+          </AdminSection>
+          <AdminSection title="任务记录">
             {jobs.map((j) => (
               <div key={j.key} className="mail-row">
                 <strong>{j.key}</strong>
@@ -206,7 +193,7 @@ export default async function Admin({
                 {j.error ? <p className="error">{j.error}</p> : null}
               </div>
             ))}
-          </Section>
+          </AdminSection>
         </aside>
       </div>
     </>

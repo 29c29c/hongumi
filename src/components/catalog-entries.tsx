@@ -1,11 +1,17 @@
 import Link from "next/link";
 import { db } from "@/lib/db";
 import { Form, Hidden } from "./form";
-import { Section, Empty } from "./ui";
+import { Empty } from "./ui";
+import AdminSection from "./admin-section";
 export default async function CatalogEntries({
   input,
 }: {
-  input: { catalog?: string; catalogQ?: string; catalogPage?: string };
+  input: {
+    catalog?: string;
+    catalogQ?: string;
+    catalogPage?: string;
+    panel?: string;
+  };
 }) {
   const kind =
       input.catalog === "novel" || input.catalog === "series"
@@ -20,7 +26,7 @@ export default async function CatalogEntries({
     ? { title: { contains: q, mode: "insensitive" as const } }
     : {};
   const url = (type = kind, n = 1) =>
-    `/admin?${new URLSearchParams({ catalog: type, catalogQ: q, catalogPage: String(n) })}#catalog-entries`;
+    `/admin?${new URLSearchParams({ panel: "catalog", catalog: type, catalogQ: q, catalogPage: String(n) })}#catalog-entries`;
   const [total, rows, blocked] = await Promise.all([
     kind === "season"
       ? db.season.count({ where })
@@ -95,7 +101,7 @@ export default async function CatalogEntries({
   ]);
   return (
     <section id="catalog-entries">
-      <Section title="收录条目管理">
+      <AdminSection title="收录条目管理" open={input.panel === "catalog"}>
         <nav className="tabs" aria-label="条目管理分类">
           {[
             ["season", "短剧季度"],
@@ -113,6 +119,7 @@ export default async function CatalogEntries({
         </nav>
         <form action="/admin#catalog-entries" className="search-bar">
           <Hidden name="catalog" value={kind} />
+          <Hidden name="panel" value="catalog" />
           <input
             name="catalogQ"
             aria-label="搜索已收录条目"
@@ -210,7 +217,7 @@ export default async function CatalogEntries({
           ) : null}
         </nav>
         {blocked.length ? (
-          <details className="catalog-blocks" open>
+          <details className="catalog-blocks">
             <summary>
               已删除条目 · 恢复收录（最近 {blocked.length} 项，可按名称搜索）
             </summary>
@@ -233,7 +240,7 @@ export default async function CatalogEntries({
             ))}
           </details>
         ) : null}
-      </Section>
+      </AdminSection>
     </section>
   );
 }

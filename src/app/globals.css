@@ -2044,6 +2044,60 @@ p {
   padding: 16px 0;
   border-bottom: 1px dashed #ddd;
 }
+.admin-section {
+  border: 1px solid #e7e7e7;
+  border-radius: 5px;
+  margin-bottom: 14px;
+  min-width: 0;
+}
+.admin-section > summary {
+  cursor: pointer;
+  padding: 13px 15px;
+  background: #fafafa;
+  color: #777;
+  border-radius: 5px;
+  overflow-wrap: anywhere;
+}
+.admin-section > summary h2 {
+  display: inline;
+  font-size: 13px;
+}
+.admin-section > summary:hover {
+  background: #fff4f8;
+}
+.admin-section > summary:focus-visible {
+  outline: 2px solid #ef7aa4;
+  outline-offset: 2px;
+}
+.admin-section[open] > summary {
+  border-bottom: 1px solid #eee;
+  border-radius: 5px 5px 0 0;
+}
+.admin-section-body {
+  padding: 15px;
+  min-width: 0;
+}
+.admin-bulk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 15px;
+  padding: 12px;
+  background: #fafafa;
+  border: 1px solid #eee;
+  border-radius: 4px;
+  margin-bottom: 15px;
+}
+.admin-bulk-bar .check { margin: 0; }
+.admin-bulk-bar form { flex-basis: 100%; }
+.admin-bulk-bar fieldset { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; }
+.admin-bulk-bar fieldset label { margin: 0; }
+.series-search { margin: 15px 0 20px; }
+.series-linker .candidate-row { overflow-wrap: anywhere; }
+.series-linker .candidate-row > label:not(.check) { max-width: 130px; }
+.series-linker > form { margin-top: 15px; }
+.admin-single-move { margin-top: 25px; }
+.admin-single-move > summary { cursor: pointer; color: #7494a7; margin-bottom: 15px; }
 .catalog-entry h3 {
   font-size: 14px;
   margin-bottom: 5px;

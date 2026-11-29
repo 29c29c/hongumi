@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { db } from "@/lib/db";
-import { Section, Time } from "./ui";
+import { Time } from "./ui";
+import AdminSection from "./admin-section";
 import { Form, Hidden } from "./form";
 
 export default async function CatalogAdmin() {
@@ -13,7 +14,7 @@ export default async function CatalogAdmin() {
     db.catalogJob.groupBy({ by: ["status"], _count: { _all: true } }),
   ]);
   return (
-    <Section title="小说与改编剧后台收录">
+    <AdminSection title="小说与改编剧后台收录">
       <p className="muted">
         {counts
           .map(
@@ -55,6 +56,6 @@ export default async function CatalogAdmin() {
         </article>
       ))}
       {!jobs.length ? <p className="muted">没有待处理或失败任务。</p> : null}
-    </Section>
+    </AdminSection>
   );
 }
