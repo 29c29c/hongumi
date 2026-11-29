@@ -42,6 +42,13 @@ export default async function NovelSearch({
     }),
   ]);
   const ids = new Map(known.map((n) => [n.sourceId, n.id]));
+  const blocks = await db.catalogBlock.findMany({
+    where: {
+      kind: "novel",
+      sourceId: { in: result?.items.map((i) => i.sourceId) || [] },
+    },
+  });
+  const deleted = new Map(blocks.map((b) => [b.sourceId, b.id]));
   return (
     <>
       <div className="page-heading">
@@ -84,6 +91,20 @@ export default async function NovelSearch({
                     <Link href={`/novel/${ids.get(item.sourceId)}`}>
                       查看小说 →
                     </Link>
+                  ) : deleted.has(item.sourceId) ? (
+                    user?.role === "ADMIN" ? (
+                      <Form
+                        command="admin.catalog.restore"
+                        confirm="恢复收录此小说？已删除的个人记录不会恢复。"
+                      >
+                        <Hidden name="id" value={deleted.get(item.sourceId)!} />
+                        <button>恢复收录小说</button>
+                      </Form>
+                    ) : (
+                      <p className="muted">
+                        管理员已删除此条目，仅管理员可恢复收录。
+                      </p>
+                    )
                   ) : user ? (
                     <Form command="novel.import">
                       <Hidden name="text" value={item.sourceId} />

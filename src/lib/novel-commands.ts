@@ -23,7 +23,13 @@ export async function executeNovel(
             })
           ).sourceId
         : novelInput(z.string().min(1).max(4000).parse(data.text));
-    const novel = await requestNovel(sourceId);
+    const deleted =
+      user.role === "ADMIN"
+        ? await db.catalogBlock.findUnique({
+            where: { kind_sourceId: { kind: "novel", sourceId } },
+          })
+        : null;
+    const novel = await requestNovel(sourceId, deleted?.id);
     return {
       redirect: `/novel/${novel.id}`,
       message: "小说资料和关联剧已加入后台收录队列",

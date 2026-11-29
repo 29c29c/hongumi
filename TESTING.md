@@ -1,5 +1,15 @@
 # 验证记录
 
+## 管理员恢复收录增量（2026-11-29）
+
+`npm run test:integration` 29/29、`npm run build`、`npm run typecheck`、`git diff --check` 通过。新增覆盖短剧删除后仅管理员恢复、普通用户伪造恢复参数仍被拒绝、上游失败保留屏蔽、恢复时发现后续季度、不恢复收藏或订阅、不生成恢复历史通知，以及小说恢复后任务重新排队。
+
+后台屏蔽列表改为「恢复收录」，支持按名称搜索；短剧/小说搜索结果对管理员显示恢复按钮，对其他用户显示管理员删除提示。旧解除屏蔽接口保留管理员权限以兼容旧客户端。
+
+浏览器使用已有 Playwright Chromium（Browser plugin not available），连接独立 `hongumi_test` 的 `http://localhost:3001`；桌面 1280×900、手机 390×844。验证后台搜索已删除条目、取消恢复保留屏蔽、确认后进入新条目、屏蔽移除及任务持久化；普通用户恢复接口返回 403，伪造普通导入参数无法绕过屏蔽。页面非空，无框架覆盖层、页面/控制台错误或手机横向溢出。修复恢复成功后表单被刷新移除、客户端跳转丢失的问题，改由 Server Action 直接跳转。
+
+截图保存在仓库外的同一验收目录：`hongumi-restore-desktop.png`、`hongumi-restore-mobile.png`。本次不需要新增数据库迁移，未恢复或修改线上条目，也未部署线上服务。恢复后的旧本站条目 ID 不保留，使用新条目链接。
+
 ## 个人主页与管理增量（2026-11-29）
 
 最终检查：`npm run test` 10/10、`npm run test:integration` 27/27、`npm run typecheck`、`npm run build`、`git diff --check` 均通过。

@@ -1,4 +1,5 @@
 import { normalize } from "./rules";
+import { requestNovel } from "./novels";
 import { recordActivity } from "./timeline";
 import { deleteCatalog } from "./catalog-management";
 import { executeNovel } from "./novel-commands";
@@ -224,6 +225,27 @@ export async function execute(
         id.parse(data.id),
         z.string().max(300).parse(data.confirmation),
       );
+    if (command === "admin.catalog.restore") {
+      await rateLimit(`catalog-restore:${user.id}`, 20, 3600);
+      const block = await db.catalogBlock.findUniqueOrThrow({
+        where: { id: id.parse(data.id) },
+      });
+      if (block.kind === "novel") {
+        const novel = await requestNovel(block.sourceId, block.id);
+        return {
+          redirect: `/novel/${novel.id}`,
+          message: "已恢复收录，小说资料和改编关系将在后台同步",
+        };
+      }
+      if (block.kind !== "season") throw new Error("不支持恢复此类条目");
+      const season = await importSeason(block.sourceId, undefined, {
+        restoreBlockId: block.id,
+      });
+      return {
+        redirect: `/subject/${season.id}`,
+        message: "已恢复收录并检查关联季度；已删除的个人记录不会恢复",
+      };
+    }
     if (command === "admin.catalog.unblock") {
       await db.catalogBlock.deleteMany({ where: { id: id.parse(data.id) } });
       return { message: "已解除自动收录屏蔽，可重新导入条目" };
@@ -347,6 +369,11 @@ export async function execute(
       command === "share"
         ? await resolveShare(z.string().min(1).max(4000).parse(data.text))
         : id.parse(data.sourceId);
+    const deleted = await db.catalogBlock.findUnique({
+      where: { kind_sourceId: { kind: "season", sourceId } },
+    });
+    if (deleted && user.role === "ADMIN")
+      return execute("admin.catalog.restore", { id: deleted.id }, user);
     const season = await importSeason(
       sourceId,
       typeof data.query === "string" ? data.query.slice(0, 120) : undefined,

@@ -87,7 +87,11 @@ export default async function CatalogEntries({
                 note: `${s._count.seasons} 个季度 · ${s._count.subscriptions} 人订阅`,
               })),
             ),
-    db.catalogBlock.findMany({ orderBy: { createdAt: "desc" }, take: 50 }),
+    db.catalogBlock.findMany({
+      where,
+      orderBy: { createdAt: "desc" },
+      take: 50,
+    }),
   ]);
   return (
     <section id="catalog-entries">
@@ -206,8 +210,10 @@ export default async function CatalogEntries({
           ) : null}
         </nav>
         {blocked.length ? (
-          <details className="catalog-blocks">
-            <summary>已删除并屏蔽自动收录（最近 {blocked.length} 项）</summary>
+          <details className="catalog-blocks" open>
+            <summary>
+              已删除条目 · 恢复收录（最近 {blocked.length} 项，可按名称搜索）
+            </summary>
             {blocked.map((b) => (
               <div key={b.id} className="catalog-block-row">
                 <span>
@@ -217,11 +223,11 @@ export default async function CatalogEntries({
                   </small>
                 </span>
                 <Form
-                  command="admin.catalog.unblock"
-                  confirm="解除屏蔽后可以重新收录，但不会恢复被删除的收藏、评价和订阅。"
+                  command="admin.catalog.restore"
+                  confirm="重新收录此条目并检查关联数据？已删除的收藏、评价和订阅不会恢复。"
                 >
                   <Hidden name="id" value={b.id} />
-                  <button>解除屏蔽</button>
+                  <button>恢复收录</button>
                 </Form>
               </div>
             ))}

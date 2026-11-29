@@ -34,9 +34,15 @@ export async function enqueueCatalog(
   });
   return client.catalogJob.findUniqueOrThrow({ where: { key } });
 }
-async function ensureNovel(sourceId: string) {
+async function ensureNovel(sourceId: string, restoreBlockId?: string) {
   return db.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`novel:${sourceId}`}))::text`;
+    if (restoreBlockId) {
+      const removed = await tx.catalogBlock.deleteMany({
+        where: { id: restoreBlockId, kind: "novel", sourceId },
+      });
+      if (!removed.count) throw new Error("屏蔽记录已变化，请刷新后重试");
+    }
     await assertNotBlocked(tx, "novel", sourceId);
     await tx.novel.createMany({
       data: [{ sourceId, title: "正在获取小说资料…" }],
@@ -45,10 +51,10 @@ async function ensureNovel(sourceId: string) {
     return tx.novel.findUniqueOrThrow({ where: { sourceId } });
   });
 }
-export async function requestNovel(sourceId: string) {
+export async function requestNovel(sourceId: string, restoreBlockId?: string) {
   fanqieId.parse(sourceId);
   invalidateNovelCache(sourceId);
-  const novel = await ensureNovel(sourceId);
+  const novel = await ensureNovel(sourceId, restoreBlockId);
   const job = await enqueueCatalog(
     db,
     "novel",

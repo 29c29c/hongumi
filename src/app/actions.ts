@@ -36,10 +36,9 @@ export async function submit(
     return { error: publicError(e) };
   }
   revalidatePath("/", "layout");
-  // Revoking the current session also makes /settings redirect during the
-  // refreshed server render. Set the destination on the server so that the
-  // password-success message survives that render.
-  if (result.logout && result.redirect) redirect(result.redirect);
+  // The refreshed page may remove the submitting form (for example when a
+  // deleted item is restored). Redirect before relying on a client effect.
+  if (result.redirect) redirect(result.redirect);
   return {
     message: result.message,
     redirect: result.redirect,

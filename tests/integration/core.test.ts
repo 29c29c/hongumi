@@ -1527,6 +1527,127 @@ test("管理员删除单季清理所有用户记录与系列订阅，其他季�
     null,
   );
 });
+test("仅管理员可恢复已删除短剧；失败保留屏蔽，重新导入检查续季但不恢复个人记录", async () => {
+  available = [
+    fixture(51, "恢复验证第51季", "恢复验证制作方"),
+    fixture(52, "恢复验证第52季", "恢复验证制作方"),
+  ];
+  identityFixtures = undefined;
+  regressionSearch = false;
+  sourceFail = false;
+  const original = await importSeason(available[0].series_id, undefined, {
+    discover: false,
+  });
+  await execute(
+    "collection",
+    { seasonId: original.id, status: "DOING", rating: 9 },
+    a,
+  );
+  await db.subscription.create({
+    data: { userId: a.id, seriesId: original.seriesId, baselineIds: [] },
+  });
+  await execute(
+    "admin.catalog.delete",
+    { kind: "season", id: original.id, confirmation: original.title },
+    admin,
+  );
+  const block = await db.catalogBlock.findUniqueOrThrow({
+    where: { kind_sourceId: { kind: "season", sourceId: original.sourceId } },
+  });
+  await assert.rejects(
+    () => execute("admin.catalog.restore", { id: block.id }, a),
+    /管理员/,
+  );
+  await assert.rejects(
+    () =>
+      execute(
+        "import",
+        { sourceId: original.sourceId, restoreBlockId: block.id },
+        a,
+      ),
+    /管理员删除/,
+  );
+  sourceFail = true;
+  try {
+    await assert.rejects(
+      () => execute("admin.catalog.restore", { id: block.id }, admin),
+      /暂不可用/,
+    );
+    assert.ok(await db.catalogBlock.findUnique({ where: { id: block.id } }));
+    assert.equal(
+      await db.season.findUnique({ where: { sourceId: original.sourceId } }),
+      null,
+    );
+  } finally {
+    sourceFail = false;
+  }
+  const restored = await execute(
+    "import",
+    { sourceId: original.sourceId },
+    admin,
+  );
+  const season = await db.season.findUniqueOrThrow({
+    where: { sourceId: original.sourceId },
+  });
+  assert.equal(restored.redirect, `/subject/${season.id}`);
+  assert.notEqual(season.id, original.id);
+  assert.equal(
+    await db.catalogBlock.findUnique({ where: { id: block.id } }),
+    null,
+  );
+  assert.equal(
+    await db.collection.count({ where: { seasonId: season.id } }),
+    0,
+  );
+  assert.equal(
+    await db.subscription.count({ where: { seriesId: season.seriesId } }),
+    0,
+  );
+  const sequel = await db.season.findUniqueOrThrow({
+    where: { sourceId: available[1].series_id },
+  });
+  assert.equal(sequel.seriesId, season.seriesId);
+  assert.equal(
+    await db.notification.count({ where: { seasonId: season.id } }),
+    0,
+  );
+});
+test("管理员恢复小说重新排队，普通用户及客户端伪造参数不能解除屏蔽", async () => {
+  const sourceId = "9999000000000099";
+  const block = await db.catalogBlock.create({
+    data: { kind: "novel", sourceId, title: "可恢复小说" },
+  });
+  await assert.rejects(
+    () => execute("admin.catalog.restore", { id: block.id }, a),
+    /管理员/,
+  );
+  await assert.rejects(
+    () =>
+      execute("novel.import", { text: sourceId, restoreBlockId: block.id }, a),
+    /管理员删除/,
+  );
+  const result = await execute(
+    "admin.catalog.restore",
+    { id: block.id },
+    admin,
+  );
+  const novel = await db.novel.findUniqueOrThrow({ where: { sourceId } });
+  assert.equal(result.redirect, `/novel/${novel.id}`);
+  assert.equal(
+    await db.catalogBlock.findUnique({ where: { id: block.id } }),
+    null,
+  );
+  assert.equal(
+    await db.catalogJob.count({
+      where: { novelId: novel.id, status: "PENDING" },
+    }),
+    1,
+  );
+  assert.equal(
+    await db.novelCollection.count({ where: { novelId: novel.id } }),
+    0,
+  );
+});
 test("管理员删除小说级联清理阅读记录、改编关系与任务，保留短剧", async () => {
   const novel = await db.novel.create({
     data: {

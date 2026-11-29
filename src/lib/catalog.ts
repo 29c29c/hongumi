@@ -105,10 +105,10 @@ export async function saveDetail(
 export async function importSeason(
   sourceId: string,
   query?: string,
-  options: { discover?: boolean } = {},
+  options: { discover?: boolean; restoreBlockId?: string } = {},
 ) {
   try {
-    await assertNotBlocked(db, "season", sourceId);
+    if (!options.restoreBlockId) await assertNotBlocked(db, "season", sourceId);
     const detail = await detailSource(sourceId);
     const search = await searchSourcePage(query || detail.title);
     let list = search.items.find((s) => s.sourceId === sourceId);
@@ -122,9 +122,25 @@ export async function importSeason(
       detail.producer ||= list.producer;
       detail.cover ||= list.cover;
     }
-    const season = await db.$transaction((tx) => saveDetail(tx, detail), {
-      timeout: 30000,
-    });
+    const season = await db.$transaction(
+      async (tx) => {
+        if (options.restoreBlockId) {
+          await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`source:${sourceId}`}))::text`;
+          const removed = await tx.catalogBlock.deleteMany({
+            where: {
+              id: options.restoreBlockId,
+              kind: "season",
+              sourceId,
+            },
+          });
+          if (!removed.count) throw new Error("屏蔽记录已变化，请刷新后重试");
+        }
+        return saveDetail(tx, detail);
+      },
+      {
+        timeout: 30000,
+      },
+    );
     // Discovery is part of importing, not contingent on a subscription. A source
     // failure must not roll back the imported entry or existing personal records.
     if (options.discover !== false) {

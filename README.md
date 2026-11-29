@@ -197,8 +197,8 @@ npm run probe                # 真实搜索、两季完整分集、候选发现�
 - 删除整个系列：删除全部季度及其用户记录、通知和订阅。
 - 删除小说：删除目录和所有用户的阅读记录、评分、评价、活动与改编关联；关联短剧保留。
 
-删除需输入完整条目名称并确认。操作在数据库事务中执行，清理相关收录任务及通知邮件队列，并阻止已删除源 ID 被自动重新收录。管理员可在屏蔽列表中解除屏蔽；这不会恢复已删除的用户记录。
+删除需输入完整条目名称并确认。操作在数据库事务中执行，清理相关收录任务及通知邮件队列，并阻止已删除源 ID 被自动重新收录。仅管理员可以在后台「已删除条目」或搜索结果中点击「恢复收录」，也可通过分享链接重新导入。短剧恢复时重新查询关联季度；小说恢复时重新排队获取资料和改编关系。短剧资料获取失败时保留屏蔽，允许重试；恢复不会找回已删除的用户记录，也不替任何用户重新收藏或订阅。普通用户仍不能导入被删除的条目。
 
 新增迁移为 `20261129000300_profile_timeline_admin`。现有安装更新源码后先运行 `npm run db:migrate`，再构建并重启网站与 worker；Compose 启动时沿用原有迁移流程。迁移本身不会删除现有条目或用户记录。
 
-新增 POST 接口：`/api/profile/bio`、`/api/password/change`、`/api/timeline/post`、`/api/timeline/remove`、`/api/admin/catalog/edit`、`/api/admin/catalog/delete`、`/api/admin/catalog/unblock`。沿用登录、同源、归属和管理员权限校验。
+新增 POST 接口：`/api/profile/bio`、`/api/password/change`、`/api/timeline/post`、`/api/timeline/remove`、`/api/admin/catalog/edit`、`/api/admin/catalog/delete`、`/api/admin/catalog/restore`。旧的 `/api/admin/catalog/unblock` 保留兼容，仍仅管理员可用。沿用登录、同源、归属和管理员权限校验。

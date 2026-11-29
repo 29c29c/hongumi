@@ -13,7 +13,7 @@ export default async function Search({
   const { q: raw, offset: rawOffset, type } = await searchParams;
   const q = (raw || "").trim().slice(0, 120),
     offset = Math.max(0, Math.min(10000, Number(rawOffset) || 0));
-  if (type === "novel") return <NovelSearch q={q} offset={offset}/>;
+  if (type === "novel") return <NovelSearch q={q} offset={offset} />;
   const user = await currentUser();
   let result: Awaited<ReturnType<typeof searchSource>> | null = null,
     error = "";
@@ -36,12 +36,24 @@ export default async function Search({
     select: { id: true, sourceId: true },
   });
   const ids = new Map(known.map((i) => [i.sourceId, i.id]));
+  const blocks = await db.catalogBlock.findMany({
+    where: {
+      kind: "season",
+      sourceId: { in: result?.items.map((i) => i.sourceId) || [] },
+    },
+  });
+  const deleted = new Map(blocks.map((b) => [b.sourceId, b.id]));
   return (
     <>
       <div className="page-heading">
         <h1>发现短剧</h1>
       </div>
-      <nav className="tabs"><Link className="active" href="/search">短剧</Link><Link href="/search?type=novel">小说</Link></nav>
+      <nav className="tabs">
+        <Link className="active" href="/search">
+          短剧
+        </Link>
+        <Link href="/search?type=novel">小说</Link>
+      </nav>
       <form className="search-bar" action="/search">
         <input
           aria-label="搜索短剧"
@@ -87,6 +99,20 @@ export default async function Search({
                     <Link href={`/subject/${ids.get(item.sourceId)}`}>
                       查看条目 →
                     </Link>
+                  ) : deleted.has(item.sourceId) ? (
+                    user?.role === "ADMIN" ? (
+                      <Form
+                        command="admin.catalog.restore"
+                        confirm="恢复收录并检查关联季度？已删除的个人记录不会恢复。"
+                      >
+                        <Hidden name="id" value={deleted.get(item.sourceId)!} />
+                        <button>恢复收录并查看</button>
+                      </Form>
+                    ) : (
+                      <p className="muted">
+                        管理员已删除此条目，仅管理员可恢复收录。
+                      </p>
+                    )
                   ) : user ? (
                     <Form command="import">
                       <Hidden name="sourceId" value={item.sourceId} />
