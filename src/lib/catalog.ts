@@ -1,4 +1,5 @@
 import { assertNotBlocked } from "./catalog-management";
+import { normaliseTags } from "./tags";
 import { enqueueCatalog } from "./novels";
 import { fanqieId } from "./fanqie-rules";
 import type { Prisma } from "@prisma/client";
@@ -27,6 +28,10 @@ export async function saveDetail(
     where: { sourceId: detail.sourceId },
   });
   const parsed = parseSeason(detail.title);
+  const tags = normaliseTags(
+    (detail.metadata as Record<string, unknown>).category,
+    (detail.metadata as Record<string, unknown>).tags,
+  );
   if (detail.identity) {
     parsed.base = relationBase(detail.title);
     parsed.number = detail.identity.index;
@@ -97,6 +102,7 @@ export async function saveDetail(
       episodeCount: detail.episodeCount,
       sourceStatus: detail.status,
       metadata: JSON.parse(JSON.stringify(detail.metadata)),
+      tags: tags.length ? tags : previous?.tags || [],
       syncedAt: new Date(),
       syncError: null,
     },

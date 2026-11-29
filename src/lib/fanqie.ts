@@ -1,4 +1,5 @@
 import { signRequest } from "./fanqie-sign.mjs";
+import { normaliseTags } from "./tags";
 import { fanqieId, losslessJson, officialRelations } from "./fanqie-rules";
 import { safeImage } from "./upstream";
 
@@ -198,6 +199,14 @@ export async function novelDetail(sourceId: string) {
     sourceId,
     title: str(page.bookName) || str(app.book_name),
     author: str(page.authorName || page.author),
+    tags: normaliseTags(
+      page.categoryV2,
+      page.category,
+      page.tags,
+      app.category_v2,
+      app.category,
+      app.tags,
+    ),
     summary: str(page.abstract),
     cover: safeImage(str(page.thumbUrl)),
     wordCount: count(page.wordNumber),

@@ -1,11 +1,17 @@
 import Link from "next/link";
 import { currentUser } from "@/lib/auth";
 import CatalogueList from "@/components/catalogue-list";
+import RankingTags from "@/components/ranking-tags";
 export const metadata = { title: "排行榜" };
 export default async function Ranking({
   searchParams,
 }: {
-  searchParams: Promise<{ type?: string; sort?: string; page?: string }>;
+  searchParams: Promise<{
+    type?: string;
+    sort?: string;
+    page?: string;
+    tag?: string;
+  }>;
 }) {
   const [input, user] = await Promise.all([searchParams, currentUser()]);
   const type = input.type === "novel" ? "novel" : "season";
@@ -28,6 +34,7 @@ export default async function Ranking({
       </nav>
       <div className="two-columns">
         <main>
+          <RankingTags type={type} tag={input.tag} sort={input.sort} />
           <CatalogueList
             type={type}
             input={input}
@@ -39,6 +46,9 @@ export default async function Ranking({
           <h2>关于排行榜</h2>
           <p className="muted">
             本站已收录条目均可入榜，零收藏、零评分条目也会展示。
+          </p>
+          <p className="muted">
+            标签来自已同步的来源资料，缺失时不按剧名猜测。筛选后的排名按当前标签范围计算。
           </p>
           <p className="muted">
             评分按公开评分的平均分排序，同分先比较评分人数，再比较收藏人数；无评分条目排在后面。

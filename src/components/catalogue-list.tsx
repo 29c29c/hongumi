@@ -7,6 +7,7 @@ import {
 } from "@/lib/catalogue-list";
 import { Cover, Empty } from "./ui";
 import QuickCollection from "./quick-collection";
+import { selectedTag } from "@/lib/tags";
 export default async function CatalogueList({
   type,
   input,
@@ -14,7 +15,7 @@ export default async function CatalogueList({
   ranking = false,
 }: {
   type: CatalogueType;
-  input: { sort?: string; page?: string; q?: string };
+  input: { sort?: string; page?: string; q?: string; tag?: string };
   viewerId?: string;
   ranking?: boolean;
 }) {
@@ -28,10 +29,15 @@ export default async function CatalogueList({
         ? "hot"
         : "latest",
   });
-  const result = await getCatalogue(type, { ...options, q: input.q }, viewerId);
+  const tag = ranking ? selectedTag(input.tag) : "";
+  const result = await getCatalogue(
+    type,
+    { ...options, q: input.q, tag },
+    viewerId,
+  );
   const root = ranking ? "/rank" : "/search";
   const url = (sort: CatalogueSort = options.sort, page = 1) =>
-    `${root}?${new URLSearchParams({ ...(type === "novel" ? { type: "novel" } : {}), sort, ...(input.q ? { q: input.q } : {}), ...(page > 1 ? { page: String(page) } : {}) })}`;
+    `${root}?${new URLSearchParams({ ...(type === "novel" ? { type: "novel" } : {}), sort, ...(tag ? { tag } : {}), ...(input.q ? { q: input.q } : {}), ...(page > 1 ? { page: String(page) } : {}) })}`;
   return (
     <div className="catalogue-list">
       <div className="catalogue-toolbar">
@@ -94,6 +100,21 @@ export default async function CatalogueList({
                 ) : null}
               </div>
               <p className="muted catalogue-meta">{row.meta}</p>
+              {ranking && row.tags.length ? (
+                <div
+                  className="catalogue-tags"
+                  aria-label={`${row.title}的标签`}
+                >
+                  {row.tags.slice(0, 6).map((label) => (
+                    <Link
+                      key={label}
+                      href={`/rank?${new URLSearchParams({ ...(type === "novel" ? { type: "novel" } : {}), sort: options.sort, tag: label })}`}
+                    >
+                      {label}
+                    </Link>
+                  ))}
+                </div>
+              ) : null}
               <p className="catalogue-summary">
                 {row.summary ? row.summary.slice(0, 130) : "简介暂无"}
                 {row.summary.length > 130 ? "…" : ""}
@@ -132,9 +153,20 @@ export default async function CatalogueList({
         ))
       ) : (
         <Empty>
-          {input.q
-            ? "本站暂无匹配条目，可在下方搜索结果中收录。"
-            : "本站还没有收录条目，搜索或通过分享链接添加第一部作品吧。"}
+          {tag ? (
+            <>
+              没有标签为「{tag}」的已收录条目。
+              <Link
+                href={`/rank?${new URLSearchParams({ ...(type === "novel" ? { type: "novel" } : {}), sort: options.sort })}`}
+              >
+                查看全部
+              </Link>
+            </>
+          ) : input.q ? (
+            "本站暂无匹配条目，可在下方搜索结果中收录。"
+          ) : (
+            "本站还没有收录条目，搜索或通过分享链接添加第一部作品吧。"
+          )}
         </Empty>
       )}
       <nav

@@ -1,5 +1,9 @@
 import { getTimeline } from "../../src/lib/timeline";
-import { getCatalogue, catalogueOptions } from "../../src/lib/catalogue-list";
+import {
+  getCatalogue,
+  getCatalogueTags,
+  catalogueOptions,
+} from "../../src/lib/catalogue-list";
 import { saveDetail } from "../../src/lib/catalog";
 import {
   requestNovel,
@@ -12,6 +16,7 @@ import { novelDetail, invalidateNovelCache } from "../../src/lib/fanqie";
 import "dotenv/config";
 import { before, after, test } from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { db } from "../../src/lib/db";
 import { execute } from "../../src/lib/commands";
@@ -813,6 +818,10 @@ function mockFanqie() {
               chapterTotal: 3,
               wordNumber: 10000,
               creationStatus: 1,
+              categoryV2: JSON.stringify([
+                { Name: "现代言情" },
+                { Name: "甜宠" },
+              ]),
             },
           }) +
           ";",
@@ -987,6 +996,7 @@ test("目录改序和上游缺章保留章节 ID、已读和吐槽", async () =>
   mockFanqie();
   try {
     const detail = await novelDetail(novelSource);
+    assert.deepEqual(detail.tags, ["现代言情", "甜宠"]);
     const old = await db.novelChapter.findFirstOrThrow({
       where: { novelId },
       orderBy: { number: "asc" },
@@ -2326,4 +2336,212 @@ test("快捷收藏仅更改本人状态，保留评分评价隐私及进度，�
     ).private,
     false,
   );
+});
+
+test("标签筛选按来源标签精确匹配，计数/分页/排序正确，小说作者检索不能绕过筛选", async () => {
+  const series = await db.series.create({
+    data: { title: "标签筛选验证", normalizedTitle: "标签筛选验证" },
+  });
+  const ids: string[] = [];
+  for (let i = 0; i < 25; i++)
+    ids.push(
+      (
+        await db.season.create({
+          data: {
+            seriesId: series.id,
+            sourceId: `tag-filter-${i}`,
+            title: `标签筛选验证${i}`,
+            tags: i === 0 ? ["都市", "甜宠", "都市"] : ["都市"],
+            createdAt: new Date(Date.UTC(2025, 0, i + 1)),
+          },
+        })
+      ).id,
+    );
+  await db.season.create({
+    data: {
+      seriesId: series.id,
+      sourceId: "tag-filter-other",
+      title: "别的标签",
+      tags: ["古装"],
+    },
+  });
+  const untagged = await db.season.create({
+    data: {
+      seriesId: series.id,
+      sourceId: "tag-filter-empty",
+      title: "暂无标签条目",
+    },
+  });
+  await db.collection.create({
+    data: { userId: a.id, seasonId: ids[0], rating: 10, private: true },
+  });
+  await db.collection.create({
+    data: { userId: b.id, seasonId: ids[1], rating: 8 },
+  });
+  const first = await getCatalogue("season", {
+    sort: "rating",
+    page: 1,
+    tag: " 都市 ",
+  });
+  assert.equal(first.total, 25);
+  assert.equal(first.rows[0].id, ids[1]);
+  assert.ok(first.rows.every((r) => r.tags.includes("都市")));
+  assert.ok(!first.rows.some((r) => r.id === untagged.id));
+  const second = await getCatalogue("season", {
+    sort: "rating",
+    page: 999,
+    tag: "都市",
+  });
+  assert.equal(second.page, 2);
+  assert.equal(second.rows.length, 5);
+  assert.equal(second.rows[0].rank, 21);
+  assert.ok(!second.rows.some((r) => first.rows.some((f) => f.id === r.id)));
+  assert.equal(
+    (await getCatalogue("season", { sort: "latest", page: 1, tag: "都市" }))
+      .rows[0].id,
+    ids[24],
+  );
+  const facets = await getCatalogueTags("season");
+  assert.equal(facets.find((t) => t.tag === "都市")!.count, 25);
+  assert.equal(
+    (await getCatalogue("season", { sort: "hot", page: 1, tag: "甜宠" }))
+      .rows[0].heat,
+    0,
+  );
+  assert.equal(
+    (await getCatalogue("season", { sort: "hot", page: 1, tag: "甜宠" }))
+      .rows[0].score,
+    null,
+  );
+  assert.equal(
+    (
+      await getCatalogue("season", {
+        sort: "rating",
+        page: 1,
+        tag: "' OR 1=1 --",
+      })
+    ).total,
+    0,
+  );
+  assert.equal(
+    (
+      await getCatalogue("season", {
+        sort: "rating",
+        page: 1,
+        tag: "不存在的标签",
+      })
+    ).total,
+    0,
+  );
+  assert.ok(
+    (
+      await getCatalogue("season", {
+        sort: "latest",
+        page: 1,
+        q: "暂无标签条目",
+      })
+    ).rows.some((r) => r.id === untagged.id),
+  );
+  const novel = await db.novel.create({
+    data: {
+      sourceId: "tag-novel-one",
+      title: "都市小说",
+      author: "筛选作者",
+      tags: ["都市"],
+    },
+  });
+  await db.novel.create({
+    data: {
+      sourceId: "tag-novel-two",
+      title: "古装小说",
+      author: "筛选作者",
+      tags: ["古装"],
+    },
+  });
+  const book = await getCatalogue("novel", {
+    sort: "rating",
+    page: 1,
+    q: "筛选作者",
+    tag: "都市",
+  });
+  assert.equal(book.total, 1);
+  assert.equal(book.rows[0].id, novel.id);
+});
+
+test("短剧和小说同步保存来源标签，来源暂缺标签时保留原分类", async () => {
+  const detail = {
+    sourceId: "tag-sync-source",
+    title: "标签同步",
+    producer: "测试制作",
+    cover: "",
+    episodeCount: 1,
+    summary: "",
+    metadata: { category: ["都市", "甜宠"], tags: ["独播", "都市"] },
+    status: "",
+    episodes: [{ sourceId: "tag-sync-ep", number: 1, title: "", duration: 0 }],
+  };
+  const season = await db.$transaction((tx) => saveDetail(tx, detail));
+  assert.deepEqual(season.tags, ["都市", "甜宠", "独播"]);
+  const refreshed = await db.$transaction((tx) =>
+    saveDetail(tx, { ...detail, metadata: {} }),
+  );
+  assert.deepEqual(refreshed.tags, season.tags);
+  mockFanqie();
+  try {
+    const source = await novelDetail(novelSource);
+    const saved = await saveNovel(source);
+    assert.deepEqual(saved.tags, ["现代言情", "甜宠"]);
+    const preserved = await saveNovel({ ...source, tags: [] });
+    assert.deepEqual(preserved.tags, saved.tags);
+  } finally {
+    globalThis.fetch = actualFetch;
+  }
+});
+
+test("标签迁移回填旧短剧分类，并只为真实小说源建立一次元数据补查任务", async () => {
+  const migration = await readFile(
+    new URL(
+      "../../prisma/migrations/20261129000400_catalogue_tags/migration.sql",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  await db.$transaction(async (tx) => {
+    // Temporary tables shadow public names only on this connection; the
+    // production-shaped migration runs without touching real test fixtures.
+    await tx.$executeRawUnsafe(
+      'CREATE TEMP TABLE "Season" (id TEXT,metadata JSONB) ON COMMIT DROP',
+    );
+    await tx.$executeRawUnsafe(
+      'CREATE TEMP TABLE "Novel" (id TEXT,"sourceId" TEXT) ON COMMIT DROP',
+    );
+    await tx.$executeRawUnsafe(
+      'CREATE TEMP TABLE "CatalogJob" (id TEXT,key TEXT UNIQUE,kind TEXT,"sourceId" TEXT,"novelId" TEXT,"updatedAt" TIMESTAMP) ON COMMIT DROP',
+    );
+    await tx.$executeRawUnsafe(
+      'INSERT INTO pg_temp."Season" VALUES (\'legacy\',\'{"category":["都市","都市","甜宠"],"tags":["爆剧","123"]}\'),(\'empty\',\'{}\')',
+    );
+    await tx.$executeRawUnsafe(
+      "INSERT INTO pg_temp.\"Novel\" VALUES ('real-book','7291819742505995283'),('placeholder','local-test-book')",
+    );
+    for (const statement of migration
+      .split(";")
+      .map((s) => s.trim())
+      .filter(Boolean))
+      await tx.$executeRawUnsafe(statement);
+    const rows = await tx.$queryRaw<
+      { id: string; tags: string[] }[]
+    >`SELECT id,tags FROM pg_temp."Season"`;
+    assert.deepEqual(
+      new Set(rows.find((r) => r.id === "legacy")!.tags),
+      new Set(["都市", "甜宠", "爆剧"]),
+    );
+    assert.deepEqual(rows.find((r) => r.id === "empty")!.tags, []);
+    const jobs = await tx.$queryRaw<
+      { key: string; novelId: string }[]
+    >`SELECT key,"novelId" FROM pg_temp."CatalogJob"`;
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].novelId, "real-book");
+    assert.equal(jobs[0].key, "novel:7291819742505995283:real-book:tags-v1");
+  });
 });

@@ -108,7 +108,12 @@ export async function saveNovel(
       const novel = await tx.novel.upsert({
         where: { sourceId: detail.sourceId },
         create: { ...values, syncedAt: new Date() },
-        update: { ...values, syncedAt: new Date(), syncError: null },
+        update: {
+          ...values,
+          tags: values.tags.length ? values.tags : undefined,
+          syncedAt: new Date(),
+          syncError: null,
+        },
       });
       for (const chapter of chapters)
         await tx.novelChapter.upsert({

@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { db } from "./db";
+import { selectedTag } from "./tags";
 export type CatalogueType = "season" | "novel";
 export type CatalogueSort = "latest" | "hot" | "rating";
 export function catalogueOptions(input: { sort?: string; page?: string }) {
@@ -15,7 +16,7 @@ export function catalogueOptions(input: { sort?: string; page?: string }) {
 }
 export async function getCatalogue(
   type: CatalogueType,
-  options: { sort: CatalogueSort; page: number; q?: string },
+  options: { sort: CatalogueSort; page: number; q?: string; tag?: string },
   viewerId?: string,
 ) {
   const novel = type === "novel",
@@ -25,8 +26,15 @@ export async function getCatalogue(
     ? Prisma.sql`"NovelCollection"`
     : Prisma.sql`"Collection"`;
   const fk = novel ? Prisma.sql`"novelId"` : Prisma.sql`"seasonId"`;
-  const filter = q
-    ? Prisma.sql`WHERE strpos(lower(s.title),lower(${q}))>0 ${novel ? Prisma.sql`OR strpos(lower(s.author),lower(${q}))>0` : Prisma.empty}`
+  const tag = selectedTag(options.tag);
+  const conditions: Prisma.Sql[] = [];
+  if (q)
+    conditions.push(
+      Prisma.sql`(strpos(lower(s.title),lower(${q}))>0 ${novel ? Prisma.sql`OR strpos(lower(s.author),lower(${q}))>0` : Prisma.empty})`,
+    );
+  if (tag) conditions.push(Prisma.sql`s.tags @> ARRAY[${tag}]::text[]`);
+  const filter = conditions.length
+    ? Prisma.sql`WHERE ${Prisma.join(conditions, " AND ")}`
     : Prisma.empty;
   const [count] = await db.$queryRaw<{ total: number }[]>(
     Prisma.sql`SELECT COUNT(*)::int AS total FROM ${table} s ${filter}`,
@@ -61,6 +69,7 @@ export async function getCatalogue(
             title: true,
             cover: true,
             summary: true,
+            tags: true,
             author: true,
             chapterCount: true,
             createdAt: true,
@@ -73,6 +82,7 @@ export async function getCatalogue(
             title: true,
             cover: true,
             summary: true,
+            tags: true,
             producer: true,
             episodeCount: true,
             createdAt: true,
@@ -111,4 +121,12 @@ export async function getCatalogue(
     ];
   });
   return { rows, total, pages, page };
+}
+
+export async function getCatalogueTags(type: CatalogueType) {
+  const table = type === "novel" ? Prisma.sql`"Novel"` : Prisma.sql`"Season"`;
+  return db.$queryRaw<{ tag: string; count: number }[]>(Prisma.sql`
+    SELECT tag,COUNT(*)::int AS count FROM ${table} s
+    CROSS JOIN LATERAL (SELECT DISTINCT unnest(s.tags) AS tag) labels
+    GROUP BY tag ORDER BY count DESC,tag ASC`);
 }
