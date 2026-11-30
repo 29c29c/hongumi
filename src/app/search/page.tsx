@@ -12,12 +12,13 @@ export default async function Search({
   searchParams: Promise<{
     q?: string;
     offset?: string;
+    source?: string;
     type?: string;
     sort?: string;
     page?: string;
   }>;
 }) {
-  const { q: raw, offset: rawOffset, type, sort, page } = await searchParams;
+  const { q: raw, offset: rawOffset, source, type, sort, page } = await searchParams;
   const q = (raw || "").trim().slice(0, 120),
     offset = Math.max(0, Math.min(10000, Number(rawOffset) || 0));
   if (type === "novel")
@@ -28,7 +29,7 @@ export default async function Search({
   if (q) {
     try {
       await rateLimit(`search:${user?.id || "public"}`, user ? 60 : 120, 60);
-      result = await searchSource(q, offset);
+      result = await searchSource(q, offset, source);
     } catch (e) {
       error = e instanceof Error ? e.message : "搜索失败";
     }
@@ -149,7 +150,7 @@ export default async function Search({
                 ) : null}
                 {result?.hasMore ? (
                   <Link
-                    href={`/search?q=${encodeURIComponent(q)}&offset=${result.nextOffset}`}
+                    href={`/search?q=${encodeURIComponent(q)}&offset=${result.nextOffset}&source=${result.provider}`}
                   >
                     下一页 →
                   </Link>

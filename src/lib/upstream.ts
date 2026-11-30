@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { searchQueries, titleRelevance } from "./search-plan";
+import { searchOfficialPage } from "./hongguo-web";
 import {
   parseSeason,
   normalize,
@@ -56,12 +57,13 @@ export function safeImage(value: string) {
 async function request(
   path: string,
   params: Record<string, string> = {},
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   const base = process.env.HONGGUO_URL || "http://127.0.0.1:8000";
   try {
     if (!cachedKey && !process.env.HONGGUO_API_KEY) {
       const keyResponse = await fetch(new URL("/api-key", base), {
-        signal: AbortSignal.timeout(10000),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),
         cache: "no-store",
       });
       if (!keyResponse.ok) throw new Error("内部接口密钥获取失败");
@@ -75,7 +77,7 @@ async function request(
     const res = await fetch(url, {
       headers: { "x-api-key": process.env.HONGGUO_API_KEY || cachedKey },
       cache: "no-store",
-      signal: AbortSignal.timeout(60000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60000)]) : AbortSignal.timeout(60000),
     });
     if (res.status === 401 || res.status === 403) cachedKey = "";
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -89,12 +91,12 @@ async function request(
     );
   }
 }
-export async function searchSourcePage(q: string, offset = 0) {
+export async function searchSourcePage(q: string, offset = 0, signal?: AbortSignal, limit = 20) {
   const data = await request("/search", {
     q,
     offset: String(offset),
-    limit: "20",
-  });
+    limit: String(limit),
+  }, signal);
   if (!Array.isArray(data.results)) throw new Error("红果搜索响应格式异常");
   return {
     items: data.results.map(sourceItem),
@@ -221,52 +223,60 @@ export async function seasonCandidates(
     );
   return candidates;
 }
-export async function searchSource(q: string, offset = 0) {
-  if (offset !== 0) return { ...await searchSourcePage(q, offset), warning: "" };
-  // Request-local memoization: variants shared by recovery and season discovery
-  // use the same upstream page without caching incomplete searches across users.
-  const pending = new Map<string, ReturnType<typeof searchSourcePage>>();
-  const searchPage = (query: string, skip = 0) => {
-    const key = JSON.stringify([query, skip]);
-    if (!pending.has(key)) pending.set(key, searchSourcePage(query, skip));
-    return pending.get(key)!;
-  };
-  const page = await searchPage(q);
-  const items = new Map(page.items.map((x) => [x.sourceId, x]));
-  const errors: string[] = [];
-  // Recover even when there is no exact anchor, or the base query only found a sequel.
-  const family = page.items.filter((x) => titleRelevance(q, x.title) === 2);
-  const numbers = new Set(family.map((x) => parseSeason(x.title).number));
-  const largest = Math.max(1, ...numbers);
-  const complete = family.length > 1 && Array.from({ length: largest }, (_, i) => i + 1).every((n) => numbers.has(n));
-  // A populated series card needs only one look-ahead. Reserve the broader
-  // recovery plan for missing first/earlier seasons and searches with no anchor.
-  const queries = complete
-    ? [`${relationBase(q)}${Math.min(99, largest + 1)}`]
-    : searchQueries(q);
-  for (let i = 0; i < queries.length; i += 4) {
-    const results = await Promise.allSettled(queries.slice(i, i + 4).map((query) => searchPage(query)));
-    for (const result of results) {
-      if (result.status === "fulfilled") {
-        for (const item of result.value.items)
-          if (titleRelevance(q, item.title)) items.set(item.sourceId, item);
-      } else errors.push(String(result.reason));
+export async function searchSource(q: string, offset = 0, requestedProvider?: string) {
+  // Search never enumerates season identities or waits for catalog discovery.
+  // A single total budget includes all optional recovery requests.
+  const signal = AbortSignal.timeout(6500);
+  if (offset !== 0) {
+    const provider = requestedProvider === "web" ? "web" : "app";
+    const page = provider === "web" ? await searchOfficialPage(q, offset, signal) : await searchSourcePage(q, offset, signal);
+    return { ...page, provider, warning: "" };
+  }
+  const errors: unknown[] = [];
+  let page: { items: SourceSeason[]; hasMore: boolean; nextOffset: number } | undefined;
+  let provider = "web";
+  try { page = await searchOfficialPage(q, 0, signal); } catch (e) { errors.push(e); }
+  const items = new Map(page?.items.map((x) => [x.sourceId, x]) || []);
+  const hasMatch = () => [...items.values()].some((item) => titleRelevance(q, item.title));
+  const base = relationBase(q);
+  // Only missing titles and explicit season aliases need extra queries. At most
+  // two web variants + one App request run together, with no subsequent waves.
+  const variants = !hasMatch()
+    ? [...new Set([base, ...base.split(/[:：]|之/).filter((part) => normalize(part).length >= 4), `${base}第`])].filter((x) => x !== q).slice(0, 2)
+    : base !== q ? [base] : [];
+  const jobs = variants.map(async (query) => {
+    const result = await searchOfficialPage(query, 0, signal);
+    return { result, provider: "web", variant: true };
+  });
+  if (!hasMatch()) jobs.push((async () => ({ result: await searchSourcePage(q, 0, signal, 10), provider: "app", variant: false }))());
+  const recovered = await Promise.allSettled(jobs);
+  // Only the original query owns its continuation. A recovered keyword may
+  // supply matches, but its cursor must never paginate the original query.
+  if (!page) {
+    const original = recovered.find((r) => r.status === "fulfilled" && !r.value.variant);
+    if (original?.status === "fulfilled") {
+      page = original.value.result;
+      provider = original.value.provider;
     }
   }
-  const anchor = [...items.values()].find((x) => titleRelevance(q, x.title));
-  if (anchor && !complete) {
-    try {
-      for (const item of await seasonCandidates(anchor, [], searchPage))
-        if (titleRelevance(q, item.title)) items.set(item.sourceId, item);
-    } catch (e) { errors.push(e instanceof Error ? e.message : "请求失败"); }
+  for (const result of recovered) {
+    if (result.status === "rejected") { errors.push(result.reason); continue; }
+    if (!page) {
+      page = { ...result.value.result, hasMore: false, nextOffset: 0 };
+      provider = result.value.provider;
+    }
+    for (const item of result.value.result.items)
+      if (!result.value.variant || titleRelevance(q, item.title)) items.set(item.sourceId, item);
   }
+  if (!page) throw errors[0] || new Error("搜索暂不可用");
   return {
     ...page,
+    provider,
     items: [...items.values()].sort((a, b) =>
       titleRelevance(q, b.title) - titleRelevance(q, a.title) ||
       (titleRelevance(q, a.title) && titleRelevance(q, b.title)
         ? (a.identity?.index || parseSeason(a.title).number) - (b.identity?.index || parseSeason(b.title).number) : 0)),
-    warning: errors.length ? `搜索结果已返回，部分补查失败：${errors[0]}` : "",
+    warning: !hasMatch() ? "暂未找到匹配剧名，以下是上游返回的推荐结果。" : errors.length ? "部分来源暂不可用，已显示可用结果。" : "",
   };
 }
 

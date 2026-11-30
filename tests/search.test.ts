@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { searchQueries } from "../src/lib/search-plan";
-import { searchSource, seasonCandidates } from "../src/lib/upstream";
+import { searchSource } from "../src/lib/upstream";
 const { searchItems, sameSeasonTitle } = createRequire(import.meta.url)("../upstream/metadata-search.cjs");
 const base = "携娃恋爱之冤家路不窄";
 const heart = "心跳比我更早认出你之雾港余温";
@@ -46,61 +46,136 @@ test("搜索计划包含无季号、前两季、上一季、下一季及主副�
   assert.ok(searchQueries(`${base}第九十九季`).length <= 20);
 });
 
-test("搜索恢复无锚点长标题、只有续季的基础名与第一季别名；部分失败保留命中和原始分页", async () => {
-  const original = globalThis.fetch;
-  const oldKey = process.env.HONGGUO_API_KEY;
+
+const video = (id: string, title: string, count = 70) => ({ video_data: { series_id: id, series_title: title, episode_cnt: count, series_cover: "https://example.com/cover.jpg" } });
+async function withSearchMock(name: string, handler: typeof fetch, run: () => Promise<void>) {
+  const original = globalThis.fetch, oldKey = process.env.HONGGUO_API_KEY, oldWeb = process.env.HONGGUO_WEB_URL;
   process.env.HONGGUO_API_KEY = "test-search";
-  const seen: string[] = [];
-  globalThis.fetch = async (input) => {
-    const url = new URL(String(input));
-    const q = url.searchParams.get("q") || "";
-    if (url.pathname === "/season-identity") return Response.json({}, { status: 404 });
-    if (url.pathname === "/seasons") return Response.json({ seasons: [] });
-    seen.push(q);
-    if (q.endsWith("第1季")) return Response.json({}, { status: 502 });
-    const results = q === base || q === `${base}第一季` ? [row("7704137681386605630", `${base}第三季`)]
-      : q === `${base}第` ? [row("7670452458404989976", base), row("7683180679403670590", `${base}第二季`)]
-      : q === "雾港余温" ? [row("7687554845137456190", heart), row("7624430941284338712", "雾港余温")]
-      : [row("unrelated", "其他推荐")];
-    return Response.json({ results, has_more: q === heart, next_offset: 20 });
-  };
-  try {
-    for (const q of [base, `${base}第一季`]) {
-      const result = await searchSource(q);
-      assert.deepEqual(result.items.filter(x => x.title.startsWith(base)).map(x => x.title), [base, `${base}第二季`, `${base}第三季`]);
-      assert.match(result.warning, /部分补查失败/);
-    }
+  process.env.HONGGUO_WEB_URL = `http://${name}.test`;
+  globalThis.fetch = handler;
+  try { await run(); } finally {
+    globalThis.fetch = original;
+    if (oldKey === undefined) delete process.env.HONGGUO_API_KEY; else process.env.HONGGUO_API_KEY = oldKey;
+    if (oldWeb === undefined) delete process.env.HONGGUO_WEB_URL; else process.env.HONGGUO_WEB_URL = oldWeb;
+  }
+}
+
+test("当前官网 JSON 接口找回完整剧名、基础名及第一季，不调用慢速 App 或季度身份", async () => {
+  const seen: URL[] = [];
+  await withSearchMock("official-results", async (input, init) => {
+    const u = new URL(String(input)); seen.push(u);
+    assert.equal(u.pathname, "/api/search/result");
+    assert.equal((init?.headers as Record<string, string>)["User-Agent"], "Mozilla/5.0");
+    const q = u.searchParams.get("query");
+    const searchList = q === heart ? [video("7687554845137456190", heart, 164), video("7691987778397015064", `${heart}第二季`, 141), video("7698942523556776985", `${heart}第三季`, 213), video("7710652745941797913", `${heart}番外`, 48)]
+      : [video("7670452458404989976", base), video("7683180679403670590", `${base}第二季`), video("7704137681386605630", `${base}第三季`)];
+    return Response.json({ searchList, hasMore: true, nextOffset: 10 });
+  }, async () => {
+    assert.equal((await searchSource(heart)).items.length, 4);
+    assert.equal((await searchSource(base)).items[0].sourceId, "7670452458404989976");
+    assert.equal((await searchSource(`${base}第一季`)).items[0].sourceId, "7670452458404989976");
+    assert.equal(seen.length, 3); // the base variant reuses the short cache
+  });
+});
+
+test("官网只回推荐时有限拆词恢复长标题，保留原始分页；续页不混用来源", async () => {
+  const seen: URL[] = [];
+  await withSearchMock("official-recovery", async (input) => {
+    const u = new URL(String(input)); seen.push(u);
+    if (u.pathname === "/search") return Response.json({ results: [row("other", "App推荐")], has_more: true, next_offset: 10 });
+    assert.equal(u.pathname, "/api/search/result");
+    const q = u.searchParams.get("query");
+    return Response.json({ searchList: q === "雾港余温" ? [video("7687554845137456190", heart), video("7624430941284338712", "雾港余温")]
+      : [video("7000000000000000001", "其他推荐")], hasMore: true, nextOffset: u.searchParams.get("page") === "2" ? 20 : 10 });
+  }, async () => {
     const result = await searchSource(heart);
     assert.equal(result.items[0].title, heart);
     assert.ok(!result.items.some(x => x.title === "雾港余温"));
-    assert.equal(result.nextOffset, 20);
-    assert.equal(result.hasMore, true);
+    assert.equal(result.provider, "web"); assert.equal(result.nextOffset, 10);
+    assert.ok(seen.length <= 4);
     seen.length = 0;
-    await searchSource(heart, 20);
-    assert.deepEqual(seen, [heart]);
-    const candidates = await seasonCandidates({ sourceId: "7704137681386605630", title: `${base}第三季`, producer: "制作方", cover: "", summary: "", episodeCount: 126 });
-    assert.ok(candidates.some(x => x.sourceId === "7670452458404989976"));
-  } finally {
-    globalThis.fetch = original;
-    if (oldKey === undefined) delete process.env.HONGGUO_API_KEY; else process.env.HONGGUO_API_KEY = oldKey;
+    await searchSource(heart, 10, "web");
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].searchParams.get("page"), "2");
+  });
+});
+
+test("官网故障退回 App，提示降级，旧 App 续页保持原游标", async () => {
+  const seen: URL[] = [];
+  await withSearchMock("official-unavailable", async (input) => {
+    const u = new URL(String(input)); seen.push(u);
+    if (u.pathname === "/api/search/result") return Response.json({ code: "search_rejected" }, { status: 403 });
+    assert.equal(u.pathname, "/search");
+    return Response.json({ results: [row("7704137681386605630", `${base}第三季`)], has_more: true, next_offset: 10 });
+  }, async () => {
+    const result = await searchSource(base);
+    assert.equal(result.provider, "app"); assert.equal(result.items[0].title, `${base}第三季`);
+    assert.match(result.warning, /部分来源/);
+    assert.equal(seen.at(-1)?.searchParams.get("limit"), "10");
+    seen.length = 0;
+    await searchSource(base, 20);
+    assert.equal(seen.length, 1); assert.equal(seen[0].searchParams.get("offset"), "20");
+  });
+});
+
+test("官网排除人物/小说与数值 ID，失效游标不可静默切换来源", async () => {
+  await withSearchMock("official-validation", async (input) => {
+    const u = new URL(String(input));
+    assert.equal(u.pathname, "/api/search/result");
+    return Response.json({ searchList: [video("7687554845137456190", heart), video(7687554845137456190 as unknown as string, "精度丢失"), { name: "演员" }], hasMore: true, nextOffset: u.searchParams.has("page") ? 10 : 10 });
+  }, async () => {
+    assert.equal((await searchSource(heart)).items.length, 1);
+    await assert.rejects(searchSource(heart, 10, "web"), /游标/);
+  });
+});
+
+test("官网与 App 均无匹配时明确标识推荐；搜索不触发季度发现", async () => {
+  await withSearchMock("only-recommendations", async (input) => {
+    const u = new URL(String(input));
+    if (u.pathname === "/api/search/result") return Response.json({ searchList: [], hasMore: false, nextOffset: 10 });
+    assert.equal(u.pathname, "/search");
+    return Response.json({ results: [row("other", "其他推荐")], has_more: false, next_offset: 10 });
+  }, async () => { assert.match((await searchSource(heart)).warning, /推荐结果/); });
+});
+
+test("原查询失败但拆词命中时，不把补查关键词的分页游标用于原查询", async () => {
+  for (const appAvailable of [true, false]) {
+    await withSearchMock(`recovery-cursor-${appAvailable}`, async (input) => {
+      const u = new URL(String(input));
+      if (u.pathname === "/search") {
+        if (!appAvailable) throw new Error("App unavailable");
+        return Response.json({ results: [], has_more: true, next_offset: 20 });
+      }
+      if (u.searchParams.get("query") === heart) throw new Error("Original unavailable");
+      return Response.json({ searchList: [video("7687554845137456190", heart)], hasMore: true, nextOffset: 10 });
+    }, async () => {
+      const result = await searchSource(heart);
+      assert.equal(result.items[0].title, heart);
+      assert.equal(result.provider, appAvailable ? "app" : "web");
+      assert.equal(result.hasMore, appAvailable);
+      assert.equal(result.nextOffset, appAvailable ? 20 : 0);
+    });
   }
 });
 
-test("完整系列卡片只补查下一季，避免每次搜索遍历所有变体", async () => {
-  const original = globalThis.fetch, oldKey = process.env.HONGGUO_API_KEY;
-  process.env.HONGGUO_API_KEY = "test-search";
-  const seen: string[] = [];
-  globalThis.fetch = async (input) => {
-    const url = new URL(String(input));
-    const q = url.searchParams.get("q") || "";
-    seen.push(q);
-    return Response.json({ results: q === base ? [row("first", base), row("second", `${base}第二季`), row("third", `${base}第三季`)] : [], has_more: false, next_offset: 20 });
-  };
-  try {
-    assert.equal((await searchSource(base)).items.length, 3);
-    assert.deepEqual(seen, [base, `${base}4`]);
-  } finally {
-    globalThis.fetch = original;
-    if (oldKey === undefined) delete process.env.HONGGUO_API_KEY; else process.env.HONGGUO_API_KEY = oldKey;
-  }
+test("App 补查无响应时在搜索总预算内结束并保留官网结果", async () => {
+  await withSearchMock("search-deadline", async (input, init) => {
+    const u = new URL(String(input));
+    if (u.pathname === "/api/search/result") return Response.json({ searchList: [video("7000000000000000001", "其他推荐")], hasMore: false, nextOffset: 10 });
+    return new Promise((_resolve, reject) => {
+      const signal = init?.signal;
+      assert.ok(signal);
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  }, async () => {
+    const start = Date.now();
+    // Keep the event loop alive: AbortSignal.timeout's timer is unreferenced.
+    const keepAlive = setInterval(() => {}, 1000);
+    try {
+      const result = await searchSource(heart);
+      assert.ok(Date.now() - start < 8000);
+      assert.match(result.warning, /推荐结果/);
+      assert.equal(result.items.length, 1);
+    } finally { clearInterval(keepAlive); }
+  });
 });

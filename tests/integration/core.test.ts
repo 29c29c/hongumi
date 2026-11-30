@@ -74,6 +74,15 @@ const server = createServer((req, res) => {
     res.end(JSON.stringify({ api_key: "test-key" }));
     return;
   }
+  if (url.pathname === "/api/search/result") {
+    res.end(JSON.stringify({
+      searchList: available.map((s, i) => ({ video_data: {
+        series_id: `99000000000000000${i}`, series_title: s.title,
+        episode_cnt: s.episode_cnt, series_cover: "", copyright: s.copyright,
+      } })), hasMore: false, nextOffset: 10,
+    }));
+    return;
+  }
   if (url.pathname === "/season-identity") {
     const identity =
       identityFixtures?.[url.searchParams.get("series_id") || ""];
@@ -148,6 +157,7 @@ before(async () => {
   );
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   process.env.HONGGUO_URL = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  process.env.HONGGUO_WEB_URL = process.env.HONGGUO_URL;
   const p = await passwordHash("integration-password");
   admin = await db.user.create({
     data: {
