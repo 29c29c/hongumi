@@ -1,5 +1,19 @@
 # 验证记录
 
+## 生产官网 403 的容器内复现与修正（2026-11-30）
+
+用户提供 SSH 连接后，在真实 `hongumi-web-1` 容器内验证：Node v22.23.5、未覆盖官网地址、未配置代理；当前简写请求头返回 HTTP 403，JSON 为 `search_rejected` / `Search is temporarily unavailable.`。同一容器、同一查询改用完整常规浏览器 UA、JSON Accept 与中文 Accept-Language 后返回 200，包含心跳正篇、第二季、第三季和番外。本机两种请求头均为 200；证实前一次本机成功没有覆盖生产官网节点的差异。不能将其直接解释为服务器 IP 被封。
+
+正式官网请求统一使用容器内已验证的完整请求头；原有 2.5 秒单次超时、6.5 秒总预算与补查数量不变。回归断言覆盖 UA、Accept 和 Accept-Language。新增 `scripts/probe-search.mjs` 为纯只读标准库脚本，可通过 stdin 在现有容器运行，无需部署新镜像；输出 Node/DNS、配置存在性、响应状态／请求 ID、剧名 ID 和拒绝正文短片段，不输出 Cookie、密钥或代理地址。
+
+本次单元测试 21/21、本地生产构建、服务器 Linux Docker 镜像内生产构建及类型检查通过。纯请求头修正没有新增数据库迁移；集成测试场景沿用前次 38 项，本次未重复运行。
+
+已直接部署到用户提供的服务器：`/opt/apps/hongumi` 只更新本次目标文件；线上 Compose `/opt/infra/compose/hongumi.yaml` 的 Web/worker 共用镜像改为 `hongumi:5401d29-search-headers`（镜像 `97debc2943d3`），仅重建两个应用容器，健康检查通过，数据库及红果数据服务保持运行。原源码和 Compose 备份在服务器 `/opt/backups/hongumi/search-headers-5401d29/`，旧镜像保留为 `hongumi:5401d29-before-search-headers`。回滚可恢复该目录的 `hongumi.yaml` 并只更新 Web/worker，旧 `hongumi:5401d29` 标签未覆盖。没有提交或推送 Git。
+
+部署后从公网逐项断言源 ID：心跳正篇 164 集、二季 141 集、三季 213 集、番外 48 集；携娃基础名和第一季别名均找到正篇 70 集、二／三季各 126 集。三个 API 请求依次约 3.15／1.30／1.25 秒，均 `provider=web`、无降级提示。第二页约 1.39 秒，10 条、`nextOffset=20`，未切换到 App。真实生产容器只读解析用户完整短分享文案，返回第一季 `7670452458404989976`，约 2.98 秒，未执行收录或收藏。
+
+Browser plugin not available，使用已有 Playwright Chromium 对真实线上页面验收，严格区分本站已收录列表和下方红果搜索结果：心跳四项、携娃两个词各三季均出现在上游结果区；点击下一页保持 `offset=10&source=web` 并显示 10 条。桌面 1280×900、手机 390×844 均无页面／控制台错误、框架覆盖层或横向溢出。心跳浏览器首开约 6.30 秒，携娃两个词约 0.91／0.98 秒；这与 API 时间分开记录，不声称所有页面冷请求均小于 1 秒。已查看 `/tmp/hongumi-live-fixed-desktop.png`、`/tmp/hongumi-live-fixed-mobile.png`，确认目标作品在真实线上可见。
+
 ## 线上搜索漏召回与延迟复核（2026-11-30）
 
 只读实测用户线上 `/search` 与 `/api/search`：完整剧名的上游结果仍只有推荐；线上已收录列表后来已有四个目标条目，不能把本地入库列表视为红果搜索已修复。实测未缓存补词约 15–20 秒，携娃基础名约 37 秒；浏览器完整标题页一次加载约 22 秒，随后缓存 API 约 0.57 秒，均未命中目标源 ID。前一节的本机 SDK 成功结果不能保证服务器 App 搜索返回相同结构。

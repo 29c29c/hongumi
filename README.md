@@ -110,6 +110,7 @@ npm run test:integration     # 专用 _test 数据库；会清空该测试库，
 npm run typecheck
 npm run build
 npm run probe                # 真实搜索、两季完整分集、候选发现、官方链接解析
+node scripts/probe-search.mjs # 只读对比官网请求头、DNS、拒绝响应；不读取账号凭据
 ```
 
 `test:integration` 需要 `TEST_DATABASE_URL` 和可用 SMTP；使用 `local:infra` 会自动提供。测试 fixture 仅用于测试，不会注入正式网站。若需要验证真实 App 短链文案，设置 `PROBE_SHARE_TEXT` 后运行 `npm run probe`。

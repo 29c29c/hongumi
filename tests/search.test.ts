@@ -65,7 +65,10 @@ test("当前官网 JSON 接口找回完整剧名、基础名及第一季，不�
   await withSearchMock("official-results", async (input, init) => {
     const u = new URL(String(input)); seen.push(u);
     assert.equal(u.pathname, "/api/search/result");
-    assert.equal((init?.headers as Record<string, string>)["User-Agent"], "Mozilla/5.0");
+    const headers = init?.headers as Record<string, string>;
+    assert.match(headers["User-Agent"], /AppleWebKit.*Chrome\/\d+.*Safari/);
+    assert.equal(headers.Accept, "application/json, text/plain, */*");
+    assert.equal(headers["Accept-Language"], "zh-CN,zh;q=0.9");
     const q = u.searchParams.get("query");
     const searchList = q === heart ? [video("7687554845137456190", heart, 164), video("7691987778397015064", `${heart}第二季`, 141), video("7698942523556776985", `${heart}第三季`, 213), video("7710652745941797913", `${heart}番外`, 48)]
       : [video("7670452458404989976", base), video("7683180679403670590", `${base}第二季`), video("7704137681386605630", `${base}第三季`)];

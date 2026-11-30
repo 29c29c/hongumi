@@ -23,7 +23,14 @@ export async function searchOfficialPage(query: string, offset: number, signal: 
   if (!work) {
     work = (async () => {
       const response = await fetch(url, {
-        headers: { "User-Agent": "Mozilla/5.0", Referer: "https://hongguoduanju.com/search/" },
+        // Some official edge nodes reject the abbreviated request headers.
+        // Keep ordinary browser content negotiation consistent across regions.
+        headers: {
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          Referer: "https://hongguoduanju.com/search/",
+          Accept: "application/json, text/plain, */*",
+          "Accept-Language": "zh-CN,zh;q=0.9",
+        },
         cache: "no-store",
         signal: AbortSignal.timeout(2500),
       });
