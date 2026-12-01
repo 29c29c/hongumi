@@ -1,3 +1,4 @@
+import { evaluationsHidden, redactEvaluation } from "./evaluation-privacy";
 import { assertNotBlocked } from "./catalog-management";
 import { randomUUID } from "node:crypto";
 import { db, type Tx } from "./db";
@@ -270,11 +271,15 @@ export async function visibleNovelCollection(
   novelId: string,
   viewerId?: string,
 ) {
-  return db.novelCollection.findFirst({
-    where: {
-      userId,
-      novelId,
-      ...(viewerId === userId ? {} : { private: false }),
-    },
-  });
+  const [collection, hidden] = await Promise.all([
+    db.novelCollection.findFirst({
+      where: {
+        userId,
+        novelId,
+        ...(viewerId === userId ? {} : { private: false }),
+      },
+    }),
+    evaluationsHidden(userId, viewerId),
+  ]);
+  return collection ? redactEvaluation(collection, hidden) : null;
 }

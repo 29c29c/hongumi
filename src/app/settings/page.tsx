@@ -67,6 +67,25 @@ export default async function Settings() {
             <button className="primary">修改密码并重新登录</button>
           </Form>
         </Section>
+        <Section title="评价隐私">
+          <Form command="settings.evaluation-privacy">
+            <label className="check">
+              <input
+                type="checkbox"
+                name="privateEvaluations"
+                defaultChecked={u.privateEvaluations}
+              />
+              将我的所有评价设为私密
+            </label>
+            <p className="muted">
+              开启后，短剧和小说的评分、短评、长评及分集／章节吐槽仅自己可见，也不参与公开评分统计。之后新写的评价同样生效。
+            </p>
+            <p className="muted">
+              保留每条收藏原来的公开／私密设置；关闭后恢复原样，不会把原本私密的内容公开。收藏状态和进度仍按原设置展示。
+            </p>
+            <button className="primary">保存评价隐私设置</button>
+          </Form>
+        </Section>
         <Section title="自动订阅系列">
           <Form command="settings.auto-subscribe">
             <label className="check">

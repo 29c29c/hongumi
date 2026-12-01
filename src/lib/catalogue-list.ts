@@ -56,8 +56,11 @@ export async function getCatalogue(
   >(Prisma.sql`
     SELECT s.id,COALESCE(a.heat,0)::int AS heat,COALESCE(a.votes,0)::int AS votes,a.score::float8 AS score
     FROM ${table} s LEFT JOIN (
-      SELECT ${fk} AS id,COUNT(*) AS heat,COUNT(rating) AS votes,AVG(rating) AS score
-      FROM ${collection} WHERE private=false GROUP BY ${fk}
+      SELECT c.${fk} AS id,COUNT(*) AS heat,
+        COUNT(c.rating) FILTER (WHERE NOT u."privateEvaluations") AS votes,
+        AVG(c.rating) FILTER (WHERE NOT u."privateEvaluations") AS score
+      FROM ${collection} c JOIN "User" u ON u.id=c."userId"
+      WHERE c.private=false GROUP BY c.${fk}
     ) a ON a.id=s.id ${filter} ORDER BY ${order} LIMIT 20 OFFSET ${(page - 1) * 20}`);
   const ids = stats.map((s) => s.id);
   const [entries, own] = await Promise.all([

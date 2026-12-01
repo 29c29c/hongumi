@@ -1,3 +1,4 @@
+import { evaluationsHidden, redactEvaluation } from "./evaluation-privacy";
 import type { Prisma, WatchStatus } from "@prisma/client";
 import { db } from "./db";
 import { statuses } from "./rules";
@@ -46,6 +47,7 @@ export async function getProfileCollections(
   viewerId: string | undefined,
   options: ReturnType<typeof profileOptions>,
 ) {
+  const hidden = await evaluationsHidden(ownerId, viewerId);
   const scope: Prisma.CollectionWhereInput = {
     userId: ownerId,
     ...(viewerId === ownerId ? {} : { private: false }),
@@ -57,7 +59,11 @@ export async function getProfileCollections(
       _count: { _all: true },
     }),
     db.collection.aggregate({
-      where: { ...scope, rating: { not: null } },
+      where: {
+        ...scope,
+        ...(hidden ? { user: { privateEvaluations: false } } : {}),
+        rating: { not: null },
+      },
       _avg: { rating: true },
       _count: { _all: true },
     }),
@@ -72,7 +78,7 @@ export async function getProfileCollections(
   const pageCount = Math.max(1, Math.ceil(filteredTotal / profilePageSize));
   const page = Math.min(options.page, pageCount);
   const orderBy: Prisma.CollectionOrderByWithRelationInput[] =
-    options.sort === "rating"
+    options.sort === "rating" && !hidden
       ? [
           { rating: { sort: "desc", nulls: "last" } },
           { updatedAt: "desc" },
@@ -124,10 +130,12 @@ export async function getProfileCollections(
           },
           _count: { _all: true },
         }),
-        db.review.findMany({
-          where: { userId: ownerId, seasonId: { in: seasonIds } },
-          select: { id: true, seasonId: true, title: true, body: true },
-        }),
+        hidden
+          ? Promise.resolve([])
+          : db.review.findMany({
+              where: { userId: ownerId, seasonId: { in: seasonIds } },
+              select: { id: true, seasonId: true, title: true, body: true },
+            }),
       ])
     : [[], []];
   return {
@@ -138,10 +146,11 @@ export async function getProfileCollections(
     pageCount,
     ratingCount: rating._count._all,
     averageRating: rating._avg.rating,
+    evaluationsPrivate: hidden,
     sections: sections.map((section) => ({
       ...section,
       items: section.items.map((item) => ({
-        ...item,
+        ...redactEvaluation(item, hidden),
         watched:
           progress.find((p) => p.seasonId === item.seasonId)?._count._all || 0,
         review: reviews.find((r) => r.seasonId === item.seasonId),

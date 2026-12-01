@@ -1,3 +1,4 @@
+import { publicEvaluationUser } from "@/lib/evaluation-privacy";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { db } from "@/lib/db";
@@ -27,6 +28,7 @@ export default async function EpisodePage({
         episodeId: id,
         comment: { not: "" },
         user: {
+          ...publicEvaluationUser,
           collections: { some: { seasonId: ep.seasonId, private: false } },
         },
       },
@@ -93,7 +95,7 @@ export default async function EpisodePage({
                   />
                 </label>
                 <p className="muted">
-                  吐槽随这季的收藏设置公开或私密；清空并保存即可删除。
+                  吐槽随这季的收藏及账户评价隐私设置展示；清空并保存即可删除。
                 </p>
                 <button className="primary">保存吐槽</button>
               </Form>

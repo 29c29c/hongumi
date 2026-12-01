@@ -1,0 +1,1 @@
+ALTER TABLE "User" ADD COLUMN "privateEvaluations" BOOLEAN NOT NULL DEFAULT false;

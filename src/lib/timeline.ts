@@ -1,3 +1,4 @@
+import { evaluationsHidden } from "./evaluation-privacy";
 import { db, type Tx } from "./db";
 import type { Prisma } from "@prisma/client";
 export const timelineFilters = {
@@ -47,9 +48,13 @@ export async function getTimeline(
   filter = "all",
   page = 1,
 ) {
+  const hidden = await evaluationsHidden(ownerId, viewerId);
   const selected = Object.hasOwn(timelineFilters, filter) ? filter : "all";
   const where: Prisma.TimelineEventWhereInput = {
     userId: ownerId,
+    ...(hidden
+      ? { AND: [{ kind: { notIn: ["COMMENT", "REVIEW"] } }] }
+      : {}),
     ...(selected === "comments"
       ? { kind: { in: ["POST", "COMMENT"] } }
       : selected === "collections"
@@ -94,5 +99,17 @@ export async function getTimeline(
     skip: (current - 1) * 20,
     take: 20,
   });
-  return { events, total, page: current, pages, filter: selected };
+  return {
+    events: hidden
+      ? events.map((event) =>
+          event.seasonId || event.novelId
+            ? { ...event, rating: null, body: "" }
+            : event,
+        )
+      : events,
+    total,
+    page: current,
+    pages,
+    filter: selected,
+  };
 }

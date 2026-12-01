@@ -30,6 +30,7 @@ model User {
   verifiedAt DateTime?
   emailNotifications Boolean @default(true)
   autoSubscribeSeries Boolean @default(false)
+  privateEvaluations Boolean @default(false)
   createdAt DateTime @default(now())
   sessions Session[]
   tokens AuthToken[]

@@ -1,3 +1,4 @@
+import { evaluationsHidden } from "@/lib/evaluation-privacy";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { db } from "@/lib/db";
@@ -17,7 +18,7 @@ export default async function ReviewPage({
     include: { user: { select: { id: true, username: true } }, novel: true },
   });
   if (!review) notFound();
-  if (!(await visibleNovelCollection(review.userId, review.novelId, u?.id)))
+  if ((await evaluationsHidden(review.userId, u?.id)) || !(await visibleNovelCollection(review.userId, review.novelId, u?.id)))
     notFound();
   return (
     <article className="long-review">

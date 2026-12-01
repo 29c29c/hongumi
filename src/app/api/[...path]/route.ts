@@ -1,3 +1,4 @@
+import { evaluationsHidden } from "@/lib/evaluation-privacy";
 import { searchNovels } from "@/lib/fanqie";
 import { novelJobState, visibleNovelCollection } from "@/lib/novels";
 import { NextRequest, NextResponse } from "next/server";
@@ -128,7 +129,13 @@ export async function GET(
         where: { userId: path[1], episode: { seasonId: path[2] } },
         select: { episodeId: true, watched: true, comment: true },
       });
-      return json({ collection, progress });
+      const hidden = await evaluationsHidden(path[1], user?.id);
+      return json({
+        collection,
+        progress: hidden
+          ? progress.map((p) => ({ ...p, comment: "" }))
+          : progress,
+      });
     }
     if (path[0] === "notifications") {
       if (!user) return json({ error: "请先登录" }, { status: 401 });

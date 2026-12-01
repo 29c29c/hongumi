@@ -32,9 +32,11 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 function Rating({
   value,
   isOwner,
+  hidden,
 }: {
   value: number | null;
   isOwner: boolean;
+  hidden: boolean;
 }) {
   return (
     <div
@@ -42,7 +44,9 @@ function Rating({
       aria-label={
         value
           ? `${isOwner ? "我的" : "个人"}评分 ${value} 分，满分 10 分`
-          : "暂未评分"
+          : hidden
+            ? "评分私密"
+            : "暂未评分"
       }
     >
       {value ? (
@@ -55,7 +59,7 @@ function Rating({
           <span className="muted">分</span>
         </>
       ) : (
-        <span className="muted">暂未评分</span>
+        <span className="muted">{hidden ? "评分私密" : "暂未评分"}</span>
       )}
     </div>
   );
@@ -238,7 +242,11 @@ export default async function UserPage({ params, searchParams }: Props) {
                             />
                           </span>
                         </div>
-                        <Rating value={item.rating} isOwner={isOwner} />
+                        <Rating
+                          value={item.rating}
+                          isOwner={isOwner}
+                          hidden={profile.evaluationsPrivate}
+                        />
                         {item.comment ? (
                           <p className="profile-short-review">{item.comment}</p>
                         ) : null}
@@ -253,7 +261,11 @@ export default async function UserPage({ params, searchParams }: Props) {
                             </p>
                           </div>
                         ) : !item.comment ? (
-                          <p className="profile-no-review">还没有写评价</p>
+                          <p className="profile-no-review">
+                            {profile.evaluationsPrivate
+                              ? "评价仅本人可见"
+                              : "还没有写评价"}
+                          </p>
                         ) : null}
                         <div className="profile-row-footer">
                           <span>
@@ -365,7 +377,11 @@ export default async function UserPage({ params, searchParams }: Props) {
               <span>
                 平均评分
                 <br />
-                <small>{profile.ratingCount} 部已评分</small>
+                <small>
+                  {profile.evaluationsPrivate
+                    ? "评分仅本人可见"
+                    : `${profile.ratingCount} 部已评分`}
+                </small>
               </span>
             </div>
             <p className="profile-privacy-note">

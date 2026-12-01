@@ -647,6 +647,18 @@ export async function execute(
     });
     return { message: "已标记已读" };
   }
+  if (command === "settings.evaluation-privacy") {
+    const enabled = flag(data.privateEvaluations);
+    await db.user.update({
+      where: { id: user.id },
+      data: { privateEvaluations: enabled },
+    });
+    return {
+      message: enabled
+        ? "所有评价已设为仅自己可见，原有公开／私密设置已保留"
+        : "已恢复每条收藏原本的公开／私密设置",
+    };
+  }
   if (command === "settings.auto-subscribe")
     return saveAutoSubscribe(user.id, flag(data.autoSubscribeSeries));
   if (command === "settings") {

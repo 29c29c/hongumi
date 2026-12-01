@@ -1,3 +1,4 @@
+import { publicEvaluationUser } from "@/lib/evaluation-privacy";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { db } from "@/lib/db";
@@ -64,7 +65,7 @@ export default async function NovelSubject({
         })
       : [],
     db.novelCollection.findMany({
-      where: { novelId: id, private: false },
+      where: { novelId: id, private: false, user: publicEvaluationUser },
       include: { user: { select: { username: true } } },
       orderBy: { updatedAt: "desc" },
       take: 50,
@@ -72,7 +73,7 @@ export default async function NovelSubject({
     db.novelReview.findMany({
       where: {
         novelId: id,
-        user: { novelCollections: { some: { novelId: id, private: false } } },
+        user: { ...publicEvaluationUser, novelCollections: { some: { novelId: id, private: false } } },
       },
       include: { user: { select: { username: true } } },
       orderBy: { updatedAt: "desc" },
@@ -84,7 +85,7 @@ export default async function NovelSubject({
         })
       : null,
     db.novelCollection.aggregate({
-      where: { novelId: id, private: false, rating: { not: null } },
+      where: { novelId: id, private: false, user: publicEvaluationUser, rating: { not: null } },
       _avg: { rating: true },
       _count: { rating: true },
     }),
@@ -358,7 +359,7 @@ export default async function NovelSubject({
                         required
                       />
                     </label>
-                    <p className="muted">长评跟随整本收藏的公开／私密设置。</p>
+                    <p className="muted">长评跟随整本收藏及账户的评价隐私设置。</p>
                     <button className="primary">保存小说长评</button>
                   </Form>
                 </Section>

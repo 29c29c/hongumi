@@ -1,3 +1,4 @@
+import { evaluationsHidden, redactEvaluation } from "@/lib/evaluation-privacy";
 import ProfileHeader from "./profile-header";
 import TimelinePreview from "./timeline-preview";
 import Link from "next/link";
@@ -18,6 +19,7 @@ export default async function NovelProfile({
 }) {
   const mine = owner.id === viewerId,
     { status, sort, page: requested } = profileOptions(input);
+  const hidden = await evaluationsHidden(owner.id, viewerId);
   const scope = { userId: owner.id, ...(mine ? {} : { private: false }) };
   const filtered = {
     ...scope,
@@ -33,11 +35,11 @@ export default async function NovelProfile({
   ]);
   const pages = Math.max(1, Math.ceil(total / 20)),
     page = Math.min(requested, pages);
-  const rows = await db.novelCollection.findMany({
+  const rawRows = await db.novelCollection.findMany({
     where: filtered,
     include: { novel: true },
     orderBy:
-      sort === "rating"
+      sort === "rating" && !hidden
         ? [{ rating: { sort: "desc", nulls: "last" } }, { updatedAt: "desc" }]
         : sort === "title"
           ? [{ novel: { title: "asc" } }, { id: "asc" }]
@@ -45,6 +47,7 @@ export default async function NovelProfile({
     take: 20,
     skip: (page - 1) * 20,
   });
+  const rows = rawRows.map((row) => redactEvaluation(row, hidden));
   const ids = rows.map((r) => r.novelId);
   const [progress, reviews] = await Promise.all([
     db.novelProgress.groupBy({
@@ -56,10 +59,12 @@ export default async function NovelProfile({
       },
       _count: { _all: true },
     }),
-    db.novelReview.findMany({
-      where: { userId: owner.id, novelId: { in: ids } },
-      select: { id: true, novelId: true, title: true, body: true },
-    }),
+    hidden
+      ? Promise.resolve([])
+      : db.novelReview.findMany({
+          where: { userId: owner.id, novelId: { in: ids } },
+          select: { id: true, novelId: true, title: true, body: true },
+        }),
   ]);
   const chapterIds = progress.map((p) => p.chapterId),
     chapters = await db.novelChapter.findMany({
@@ -107,7 +112,7 @@ export default async function NovelProfile({
                   {readingStatuses[c.status]} · 已读{" "}
                   {totals.get(c.novelId) || 0} / {c.novel.chapterCount} 章{" "}
                   {c.private ? "· 私密" : ""} ·{" "}
-                  {c.rating ? `${c.rating} 分` : "未评分"}
+                  {hidden ? "评分私密" : c.rating ? `${c.rating} 分` : "未评分"}
                 </p>
                 <p className="prose">{c.comment}</p>
                 {review ? (

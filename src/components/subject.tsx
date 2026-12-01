@@ -1,3 +1,4 @@
+import { publicEvaluationUser } from "@/lib/evaluation-privacy";
 import OriginalRelations from "./original-relations";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -58,7 +59,7 @@ export default async function Subject({
         })
       : Promise.resolve([]),
     db.collection.findMany({
-      where: { seasonId: id, private: false },
+      where: { seasonId: id, private: false, user: publicEvaluationUser },
       include: { user: { select: { id: true, username: true } } },
       orderBy: { updatedAt: "desc" },
       take: 200,
@@ -71,7 +72,7 @@ export default async function Subject({
       : Promise.resolve(null),
     db.collection.groupBy({
       by: ["rating"],
-      where: { seasonId: id, private: false, rating: { not: null } },
+      where: { seasonId: id, private: false, user: publicEvaluationUser, rating: { not: null } },
       _count: { _all: true },
     }),
     db.collection.groupBy({
@@ -355,7 +356,7 @@ export default async function Subject({
                         defaultValue={ownReview?.body}
                       />
                     </label>
-                    <p className="muted">长评可见性随这部剧的收藏设置。</p>
+                    <p className="muted">长评可见性随这部剧的收藏及账户评价隐私设置。</p>
                     <button className="primary">保存长评</button>
                   </Form>
                 </Section>

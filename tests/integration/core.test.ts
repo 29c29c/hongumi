@@ -1,4 +1,5 @@
 import { getTimeline } from "../../src/lib/timeline";
+import { evaluationsHidden, publicEvaluationUser } from "../../src/lib/evaluation-privacy";
 import {
   getCatalogue,
   getCatalogueTags,
@@ -34,7 +35,7 @@ import {
   approveCandidate,
   notifyNewSeason,
 } from "../../src/lib/catalog";
-import { visibleCollection, publicReviews } from "../../src/lib/queries";
+import { visibleCollection, publicReviews, publicCollectionWhere } from "../../src/lib/queries";
 import {
   getProfileCollections,
   profileOptions,
@@ -2956,4 +2957,127 @@ test("自动订阅基线异步持久化，失败重试不补发历史，之后�
     }),
     0,
   );
+});
+
+test("评价全局私密覆盖新旧短剧/小说评价，关闭恢复逐条设置且不改写数据", async () => {
+  const owner = await db.user.create({ data: {
+    username: "privacy-owner", email: "privacy-owner@test.invalid",
+    passwordHash: a.passwordHash, verifiedAt: new Date(), emailNotifications: false,
+  } });
+  assert.equal(owner.privateEvaluations, false);
+  const series = await db.series.create({ data: { title: "隐私测试", normalizedTitle: "隐私测试" } });
+  const seasons = await Promise.all([1, 2, 3].map(n => db.season.create({ data: {
+    title: `隐私测试第${n}季`, sourceId: `privacy-season-${n}`, seriesId: series.id, number: n,
+  } })));
+  const novels = await Promise.all([1, 2].map(n => db.novel.create({ data: {
+    title: `隐私测试小说${n}`, sourceId: `privacy-novel-${n}`,
+  } })));
+  const ep = await db.episode.create({ data: { seasonId: seasons[0].id, sourceId: "privacy-ep", number: 1 } });
+  const chapter = await db.novelChapter.create({ data: { novelId: novels[0].id, sourceId: "privacy-chapter", number: 1, title: "隐私测试章节" } });
+  for (const [i, season] of seasons.slice(0, 2).entries()) {
+    await execute("collection", { seasonId: season.id, status: "DOING", rating: 9 - i, comment: `privacy-short-${i}`, private: i === 1 }, owner);
+    await execute("review", { seasonId: season.id, title: `privacy-long-${i}`, body: `privacy-body-${i}` }, owner);
+  }
+  for (const [i, novel] of novels.entries()) {
+    await execute("novel.collection", { novelId: novel.id, status: "DOING", rating: 8 - i, comment: `privacy-novel-short-${i}`, private: i === 1 }, owner);
+    await execute("novel.review", { novelId: novel.id, title: `privacy-novel-long-${i}`, body: `privacy-novel-body-${i}` }, owner);
+  }
+  await execute("progress", { episodeId: ep.id, watched: true }, owner);
+  await execute("episode.comment", { episodeId: ep.id, comment: "privacy-episode-comment" }, owner);
+  await execute("novel.progress", { chapterId: chapter.id, read: true }, owner);
+  await execute("novel.chapter.comment", { chapterId: chapter.id, comment: "privacy-chapter-comment" }, owner);
+  await execute("timeline.post", { body: "独立时间胶囊吐槽仍公开" }, owner);
+  const snapshot = () => Promise.all([
+    db.collection.findMany({ where: { userId: owner.id }, orderBy: { id: "asc" } }),
+    db.novelCollection.findMany({ where: { userId: owner.id }, orderBy: { id: "asc" } }),
+    db.review.findMany({ where: { userId: owner.id }, orderBy: { id: "asc" } }),
+    db.novelReview.findMany({ where: { userId: owner.id }, orderBy: { id: "asc" } }),
+    db.progress.findMany({ where: { userId: owner.id } }),
+    db.novelProgress.findMany({ where: { userId: owner.id } }),
+    db.timelineEvent.findMany({ where: { userId: owner.id }, orderBy: { id: "asc" } }),
+  ]);
+  const original = await snapshot();
+  assert.equal((await publicReviews(seasons[0].id)).length, 1);
+  await assert.rejects(() => execute("settings.evaluation-privacy", { privateEvaluations: true }, null), /登录/);
+  await execute("settings.evaluation-privacy", { privateEvaluations: true, userId: b.id }, owner);
+  assert.equal((await db.user.findUniqueOrThrow({ where: { id: b.id } })).privateEvaluations, false);
+  assert.equal((await db.user.findUniqueOrThrow({ where: { id: owner.id } })).emailNotifications, false);
+  assert.deepEqual(await snapshot(), original);
+  for (const viewer of [undefined, b.id, admin.id]) {
+    assert.equal(await evaluationsHidden(owner.id, viewer), true);
+    const publicCollection = await visibleCollection(owner.id, seasons[0].id, viewer);
+    assert.equal(publicCollection?.rating, null);
+    assert.equal(publicCollection?.comment, "");
+    assert.equal(publicCollection?.status, "DOING");
+    assert.equal(await visibleCollection(owner.id, seasons[1].id, viewer), null);
+    assert.equal((await visibleNovelCollection(owner.id, novels[0].id, viewer))?.comment, "");
+    assert.equal((await visibleNovelCollection(owner.id, novels[0].id, viewer))?.rating, null);
+    assert.equal(await visibleNovelCollection(owner.id, novels[1].id, viewer), null);
+    const profile = await getProfileCollections(owner.id, viewer, profileOptions({ status: "ALL", sort: "rating" }));
+    assert.equal(profile.total, 1);
+    assert.equal(profile.ratingCount, 0);
+    assert.equal(profile.averageRating, null);
+    assert.equal(profile.sections[0].items[0].rating, null);
+    assert.equal(profile.sections[0].items[0].comment, "");
+    assert.equal(profile.sections[0].items[0].review, undefined);
+    assert.equal(profile.sections[0].items[0].watched, 1);
+    const timeline = await getTimeline(owner.id, viewer);
+    assert.ok(timeline.events.some(e => e.kind === "POST" && e.body === "独立时间胶囊吐槽仍公开"));
+    assert.ok(timeline.events.some(e => e.kind === "COLLECTION"));
+    assert.ok(timeline.events.some(e => e.kind === "PROGRESS"));
+    assert.ok(!timeline.events.some(e => ["COMMENT", "REVIEW"].includes(e.kind)));
+    assert.ok(timeline.events.every(e => !e.seasonId && !e.novelId || e.body === "" && e.rating === null));
+    assert.equal((await getTimeline(owner.id, viewer, "reviews")).total, 0);
+    assert.equal((await getTimeline(owner.id, viewer, "comments")).total, 1); // independent POST
+  }
+  assert.equal(await evaluationsHidden(owner.id, owner.id), false);
+  assert.equal((await visibleCollection(owner.id, seasons[0].id, owner.id))?.rating, 9);
+  assert.equal((await visibleNovelCollection(owner.id, novels[1].id, owner.id))?.rating, 7);
+  assert.equal((await getProfileCollections(owner.id, owner.id, profileOptions({ status: "ALL" }))).ratingCount, 2);
+  assert.ok((await getTimeline(owner.id, owner.id)).events.some(e => e.kind === "REVIEW"));
+  assert.equal((await publicReviews(seasons[0].id)).length, 0);
+  assert.equal(await db.collection.count({ where: publicCollectionWhere(seasons[0].id) }), 0);
+  assert.equal(await db.progress.count({ where: { episodeId: ep.id, comment: { not: "" }, user: publicEvaluationUser } }), 0);
+  assert.equal(await db.novelProgress.count({ where: { chapterId: chapter.id, comment: { not: "" }, user: publicEvaluationUser } }), 0);
+  // New evaluations and edits while enabled inherit the override without changing their own privacy.
+  await execute("collection", { seasonId: seasons[2].id, status: "DONE", rating: 1, comment: "privacy-new-review", private: false }, owner);
+  await execute("novel.collection", { novelId: novels[0].id, status: "DONE", rating: 6, comment: "privacy-edited-review", private: false }, owner);
+  assert.equal((await visibleCollection(owner.id, seasons[2].id, b.id))?.comment, "");
+  const hiddenSorted = await getProfileCollections(owner.id, b.id, profileOptions({ status: "ALL", sort: "rating" }));
+  const recentSorted = await getProfileCollections(owner.id, b.id, profileOptions({ status: "ALL", sort: "updated" }));
+  assert.deepEqual(hiddenSorted.sections[0].items.map(c => c.seasonId), recentSorted.sections[0].items.map(c => c.seasonId));
+  assert.equal(hiddenSorted.sections[0].items[0].seasonId, seasons[2].id);
+  const updated = await snapshot();
+  await execute("settings.evaluation-privacy", { privateEvaluations: false }, owner);
+  assert.deepEqual(await snapshot(), updated);
+  assert.equal((await visibleCollection(owner.id, seasons[0].id, b.id))?.rating, 9);
+  assert.equal((await visibleCollection(owner.id, seasons[2].id))?.comment, "privacy-new-review");
+  assert.equal((await visibleNovelCollection(owner.id, novels[0].id, b.id))?.rating, 6);
+  assert.equal(await visibleCollection(owner.id, seasons[1].id), null);
+  assert.equal(await visibleNovelCollection(owner.id, novels[1].id, admin.id), null);
+  assert.equal((await publicReviews(seasons[0].id)).length, 1);
+  assert.equal((await publicReviews(seasons[1].id)).length, 0);
+  assert.ok((await getTimeline(owner.id, b.id)).events.some(e => e.body === "privacy-episode-comment"));
+  assert.ok((await getTimeline(owner.id, b.id)).events.some(e => e.body === "privacy-chapter-comment"));
+});
+
+test("排行榜全局私密评分不计分票但保留公开收藏热度，恢复后统计还原", async () => {
+  const owner = await db.user.findUniqueOrThrow({ where: { username: "privacy-owner" } });
+  for (const type of ["season", "novel"] as const) {
+    const q = type === "season" ? "隐私测试第1季" : "隐私测试小说1";
+    const before = await getCatalogue(type, { sort: "rating", page: 1, q });
+    assert.equal(before.rows.length, 1);
+    assert.equal(before.rows[0].votes, 1);
+    assert.equal(before.rows[0].heat, 1);
+    await execute("settings.evaluation-privacy", { privateEvaluations: true }, owner);
+    const hidden = await getCatalogue(type, { sort: "rating", page: 1, q });
+    assert.equal(hidden.rows[0].score, null);
+    assert.equal(hidden.rows[0].votes, 0);
+    assert.equal(hidden.rows[0].heat, 1);
+    await execute("settings.evaluation-privacy", { privateEvaluations: false }, owner);
+    const restored = await getCatalogue(type, { sort: "rating", page: 1, q });
+    assert.equal(restored.rows[0].score, before.rows[0].score);
+    assert.equal(restored.rows[0].votes, before.rows[0].votes);
+    assert.equal(restored.rows[0].heat, before.rows[0].heat);
+  }
 });
