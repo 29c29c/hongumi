@@ -13,7 +13,7 @@ import {
   type SourceDetail,
   type SourceSeason,
 } from "./upstream";
-import { matchRelation, normalize, parseSeason, relationBase } from "./rules";
+import { matchRelation, normalize, parseSeason, relationBase, canonicalSeriesTitle, seasonTitleOrder } from "./rules";
 export async function lockSeries(tx: Tx, id: string) {
   await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`series:${id}`}))::text`;
 }
@@ -28,6 +28,8 @@ export async function saveDetail(
     where: { sourceId: detail.sourceId },
   });
   const parsed = parseSeason(detail.title);
+  parsed.base = relationBase(detail.title);
+  if (!parsed.explicit) parsed.number = seasonTitleOrder(detail.title).number;
   const tags = normaliseTags(
     (detail.metadata as Record<string, unknown>).category,
     (detail.metadata as Record<string, unknown>).tags,
@@ -87,7 +89,7 @@ export async function saveDetail(
   }
   if (fanqieId.safeParse(detail.sourceId).success)
     await enqueueCatalog(tx, "original", detail.sourceId);
-  return tx.season.update({
+  const saved = await tx.season.update({
     where: { id: season.id },
     data: {
       title: detail.title,
@@ -107,6 +109,46 @@ export async function saveDetail(
       syncError: null,
     },
   });
+  await refreshSeriesName(tx, seriesId);
+  return saved;
+}
+// Names change in place: IDs, collections, subscriptions and review links stay stable.
+export async function refreshSeriesName(tx: Tx, seriesId: string) {
+  const series = await tx.series.findUniqueOrThrow({
+    where: { id: seriesId }, include: { seasons: true },
+  });
+  if (series.mergedIntoId) return;
+  // Old bare-number entries were stored as season 1. Correct only inferred
+  // numbers, never official/admin numbers, and leave collisions for review.
+  for (const season of series.seasons) {
+    const parsed = seasonTitleOrder(season.title);
+    if (!season.explicitNumber && parsed.numbered && season.number !== parsed.number
+      && !series.seasons.some(s => s.id !== season.id && s.number === parsed.number)) {
+      await tx.season.update({ where: { id: season.id }, data: { number: parsed.number } });
+      season.number = parsed.number;
+    }
+  }
+  const title = canonicalSeriesTitle(series.title, series.seasons);
+  if (series.title !== title || series.normalizedTitle !== normalize(title))
+    await tx.series.update({ where: { id: seriesId }, data: { title, normalizedTitle: normalize(title) } });
+}
+// Run on worker startup so existing data is repaired without contacting upstream.
+export async function repairSeriesNames() {
+  let cursor: string | undefined;
+  while (true) {
+    const page = await db.series.findMany({
+      where: { mergedIntoId: null }, orderBy: { id: "asc" }, take: 100,
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      select: { id: true },
+    });
+    if (!page.length) return;
+    for (const series of page)
+      await db.$transaction(async tx => {
+        await lockSeries(tx, series.id);
+        await refreshSeriesName(tx, series.id);
+      });
+    cursor = page.at(-1)!.id;
+  }
 }
 export async function importSeason(
   sourceId: string,
@@ -203,13 +245,21 @@ export async function discoverSeries(seriesId: string) {
     where: { id: seriesId },
     include: { seasons: true },
   });
+  series.seasons.sort((a, b) => {
+    const x = seasonTitleOrder(a.title), y = seasonTitleOrder(b.title);
+    const family = normalize(relationBase(series.title));
+    return Number(normalize(x.base) !== family) - Number(normalize(y.base) !== family)
+      || Number(x.numbered) - Number(y.numbered) || x.number - y.number
+      || a.number - b.number || a.sourceId.localeCompare(b.sourceId);
+  });
   const first = series.seasons[0];
+  series.title = canonicalSeriesTitle(series.title, series.seasons);
   if (!first) throw new Error("系列没有可查询的季条目");
   try {
     const identity = await sourceIdentity(first.sourceId);
     if (identity) {
       first.number = identity.index;
-      series.title = relationBase(first.title);
+      series.title = canonicalSeriesTitle(series.title, series.seasons);
     }
     const candidates = await seasonCandidates(
       {
@@ -272,6 +322,9 @@ export async function discoverSeries(seriesId: string) {
             },
           });
         }
+        await refreshSeriesName(tx, seriesId);
+        const live = await tx.series.findUniqueOrThrow({ where: { id: seriesId } });
+        series.title = live.title;
         const seasons = await tx.season.findMany({ where: { seriesId } });
         await tx.subscription.updateMany({
           where: { seriesId, baselineReady: false },
@@ -317,11 +370,16 @@ export async function discoverSeries(seriesId: string) {
               sourceId: c.sourceId,
               title: c.title,
               producer: c.producer,
-              number: c.identity?.index || parseSeason(c.title).number,
+              number: c.identity?.index || seasonTitleOrder(c.title).number,
               reason: match.reason,
               data: c as unknown as Prisma.InputJsonValue,
             },
-            update: {},
+            update: {
+              title: c.title, producer: c.producer,
+              number: c.identity?.index || seasonTitleOrder(c.title).number,
+              reason: match.reason,
+              data: c as unknown as Prisma.InputJsonValue,
+            },
           });
           if (
             match.auto &&

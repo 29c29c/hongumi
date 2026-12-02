@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { db } from "./db";
 import { detailSource } from "./upstream";
-import { lockSeries, saveDetail, transferEmptySeries } from "./catalog";
+import { lockSeries, saveDetail, transferEmptySeries, refreshSeriesName } from "./catalog";
 import { assertNotBlocked } from "./catalog-management";
 
 export const batchItems = z.preprocess(
@@ -101,6 +101,7 @@ export async function attachSeasons(
         },
         data: { status: "REJECTED", reason: "管理员已纠正关联" },
       });
+      await refreshSeriesName(tx, seriesId);
       for (const oldId of new Set(current.map((s) => s.seriesId)))
         await transferEmptySeries(tx, oldId, seriesId);
     },

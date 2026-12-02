@@ -25,6 +25,7 @@ import {
   lockSeries,
   subscribe,
   transferEmptySeries,
+  refreshSeriesName,
 } from "./catalog";
 import { resolveShare } from "./upstream";
 const id = z.string().min(1).max(160);
@@ -380,6 +381,7 @@ export async function execute(
           where: { id: seasonId },
           data: { seriesId, number, explicitNumber: true },
         });
+        await refreshSeriesName(tx, seriesId);
         await transferEmptySeries(tx, old.seriesId, seriesId);
         await tx.seasonCandidate.updateMany({
           where: { seriesId: old.seriesId, sourceId: old.sourceId },

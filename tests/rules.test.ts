@@ -116,3 +116,16 @@ test("官方关系优先于标题和制作方；合集冲突禁止算法覆盖",
   );
   assert.equal(relationBase("故事2025"), "故事2025");
 });
+
+test("系列名去掉续季标记，正篇优先且不误删年份及标题内部数字", async () => {
+  const { canonicalSeriesTitle, seasonTitleOrder } = await import("../src/lib/rules");
+  for (const title of ["反派拿捏2", "反派拿捏３", "反派拿捏第二季", "反派拿捏（第三季）", "反派拿捏【第2部】", "反派拿捏 S03", "反派拿捏 Season 3", "反派拿捏第二季：归来"])
+    assert.equal(relationBase(title), "反派拿捏", title);
+  for (const title of ["重返2025", "倒计时100", "八年后的女儿来催婚", "第3次心动", "三十而已", "第四季"])
+    assert.equal(relationBase(title), title);
+  assert.equal(seasonTitleOrder("故事2").number, 2);
+  assert.equal(parseSeason("故事2").explicit, false);
+  assert.equal(canonicalSeriesTitle("反派拿捏3", [{ title: "反派拿捏3", number: 3 }, { title: "反派拿捏2", number: 2 }, { title: "反派拿捏", number: 1 }]), "反派拿捏");
+  assert.equal(canonicalSeriesTitle("反派拿捏第三季", [{ title: "反派拿捏第三季", number: 3 }]), "反派拿捏");
+  assert.equal(canonicalSeriesTitle("管理员自定义系列", [{ title: "别名第三季", number: 3 }]), "管理员自定义系列");
+});

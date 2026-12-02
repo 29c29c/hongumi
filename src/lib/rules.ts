@@ -40,11 +40,11 @@ export function normalize(s: string) {
 }
 export function parseSeason(title: string) {
   const text = title.normalize("NFKC").trim();
+  // Explicit season labels may be bracketed, or followed by a sequel subtitle.
+  // Keep years, episode counts and numbers inside the actual title intact.
   const m =
-    /^(.*?)(?:第?([零〇一二两三四五六七八九十百\d]+)[季部]|\((?:第)?([零〇一二两三四五六七八九十百\d]+)\)|\s*season\s*(\d+))$/i.exec(
-      text,
-    );
-  const number = m ? numeral(m[2] || m[3] || m[4]) : 1;
+    /^(.*?)[\s:：·_-]*[([【]?\s*(?:第?([零〇一二两三四五六七八九十百\d]+)[季部]|(?:第)?([零〇一二两三四五六七八九十百\d]+)(?=[)\]】])|(?<![a-z])season\s*(\d+)|(?<![a-z])s\s*(\d+))\s*[)\]】]?(?:\s*[:：·—-]\s*.+)?$/i.exec(text);
+  const number = m ? numeral(m[2] || m[3] || m[4] || m[5]) : 1;
   const explicit = Boolean(m && m[1].trim() && number >= 1 && number <= 99);
   return {
     base: explicit ? m![1].trim() : text,
@@ -88,11 +88,33 @@ export type OfficialIdentity = {
   contentType: string;
   aiType: string;
 };
-export function relationBase(title: string) {
+// Bare suffixes are useful for naming and ordering, but alone are not proof of
+// membership. matchSeason still requires an explicit season label.
+export function seasonTitleOrder(title: string) {
   const parsed = parseSeason(title);
-  return parsed.explicit
-    ? parsed.base
-    : parsed.base.replace(/(?<!\d)([2-9]|[1-9]\d)$/, "").trim();
+  if (parsed.explicit) return { ...parsed, numbered: true };
+  const text = title.normalize("NFKC").trim();
+  const match = /^(.*?[^\d])([1-9]\d?)$/.exec(text);
+  return match && match[1].trim()
+    ? { base: match[1].replace(/[\s:：·_-]+$/, "").trim(), number: Number(match[2]), explicit: false, numbered: true }
+    : { ...parsed, numbered: false };
+}
+export function relationBase(title: string) {
+  return seasonTitleOrder(title).base;
+}
+export function canonicalSeriesTitle(
+  current: string,
+  seasons: { title: string; number: number }[],
+) {
+  // Preserve deliberately chosen series names unless they name a season of
+  // this family. Never use an unapproved candidate to rename another family.
+  const base = relationBase(current);
+  const family = seasons.filter(s => normalize(relationBase(s.title)) === normalize(base));
+  const ordered = family.map(s => ({ ...s, parsed: seasonTitleOrder(s.title) }))
+    .sort((a, b) => Number(a.parsed.numbered) - Number(b.parsed.numbered)
+      || a.parsed.number - b.parsed.number || a.number - b.number
+      || a.title.localeCompare(b.title));
+  return ordered[0]?.parsed.base || base;
 }
 export function matchRelation(
   current: OfficialIdentity | undefined,

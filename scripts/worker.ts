@@ -1,6 +1,7 @@
 import "dotenv/config";
 import { processCatalogJobs } from "../src/lib/novels";
 import { db } from "../src/lib/db";
+import { repairSeriesNames } from "../src/lib/catalog";
 import { tick } from "../src/lib/worker";
 let running = false;
 async function run() {
@@ -21,6 +22,7 @@ async function runCatalog() {
   catalogRunning = true;
   try { await processCatalogJobs(2); } catch(e) { console.error("[catalog]", e instanceof Error ? e.message : "同步失败"); } finally { catalogRunning = false; }
 }
+await repairSeriesNames();
 await run();
 void runCatalog();
 const timer = setInterval(run, 30000);

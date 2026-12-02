@@ -5,7 +5,7 @@ import {
   getCatalogueTags,
   catalogueOptions,
 } from "../../src/lib/catalogue-list";
-import { saveDetail } from "../../src/lib/catalog";
+import { repairSeriesNames, saveDetail } from "../../src/lib/catalog";
 import {
   requestNovel,
   processCatalogJobs,
@@ -3080,4 +3080,38 @@ test("排行榜全局私密评分不计分票但保留公开收藏热度，恢�
     assert.equal(restored.rows[0].votes, before.rows[0].votes);
     assert.equal(restored.rows[0].heat, before.rows[0].heat);
   }
+});
+
+
+test("先收录裸数字第三季时审核归属使用正篇系列名；旧名称与推断季号修复保留个人记录", async () => {
+  identityFixtures = undefined;
+  regressionSearch = false;
+  available = [fixture(9001, "命名回归3", "命名制作"), fixture(9002, "命名回归2", "命名制作"), fixture(9003, "命名回归", "命名制作")];
+  const third = await importSeason("test-season-9001", undefined, { discover: false });
+  assert.equal(third.number, 3);
+  assert.equal((await db.series.findUniqueOrThrow({ where: { id: third.seriesId } })).title, "命名回归");
+  await db.series.update({ where: { id: third.seriesId }, data: { title: "命名回归3", normalizedTitle: "命名回归3" } });
+  await db.season.update({ where: { id: third.id }, data: { number: 1, explicitNumber: false } });
+  const collection = await db.collection.create({ data: { userId: b.id, seasonId: third.id, status: "DONE", rating: 8 } });
+  const subscription = await db.subscription.create({ data: { userId: b.id, seriesId: third.seriesId, baselineIds: available.map(s => s.series_id) } });
+  const notices = await db.notification.count({ where: { userId: b.id } });
+  await repairSeriesNames();
+  await repairSeriesNames();
+  assert.equal((await db.series.findUniqueOrThrow({ where: { id: third.seriesId } })).title, "命名回归");
+  assert.equal((await db.season.findUniqueOrThrow({ where: { id: third.id } })).number, 3);
+  assert.deepEqual(await db.collection.findUniqueOrThrow({ where: { id: collection.id } }), collection);
+  assert.deepEqual(await db.subscription.findUniqueOrThrow({ where: { id: subscription.id } }), subscription);
+  await discoverSeries(third.seriesId);
+  const candidates = await db.seasonCandidate.findMany({ where: { seriesId: third.seriesId, status: "PENDING" } });
+  assert.deepEqual(candidates.map(c => c.number).sort(), [1, 2]);
+  const root = candidates.find(c => c.sourceId === "test-season-9003")!;
+  await approveCandidate(root.id, 1);
+  const series = await db.series.findUniqueOrThrow({ where: { id: third.seriesId }, include: { seasons: true } });
+  assert.equal(series.title, "命名回归");
+  assert.equal(series.seasons.length, 2);
+  assert.equal(await db.notification.count({ where: { userId: b.id } }), notices);
+  // Deliberate admin numbering is never changed by title inference.
+  await db.season.update({ where: { id: third.id }, data: { number: 7, explicitNumber: true } });
+  await repairSeriesNames();
+  assert.equal((await db.season.findUniqueOrThrow({ where: { id: third.id } })).number, 7);
 });

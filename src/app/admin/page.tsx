@@ -1,3 +1,4 @@
+import { canonicalSeriesTitle, seasonTitleOrder } from "@/lib/rules";
 import CandidateReview from "@/components/candidate-review";
 import SeriesManager from "@/components/series-manager";
 import CatalogEntries from "@/components/catalog-entries";
@@ -28,7 +29,7 @@ export default async function Admin({
   const [candidates, series, seasons, mail, jobs] = await Promise.all([
     db.seasonCandidate.findMany({
       where: { status: "PENDING" },
-      include: { series: true },
+      include: { series: { include: { seasons: { select: { title: true, number: true } } } } },
       orderBy: { createdAt: "asc" },
       take: 50,
     }),
@@ -61,11 +62,12 @@ export default async function Admin({
                 id: c.id,
                 title: c.title,
                 seriesId: c.seriesId,
-                seriesTitle: c.series.title,
+                seriesTitle: canonicalSeriesTitle(c.series.title, c.series.seasons),
                 producer: c.producer,
                 reason: c.reason,
                 sourceId: c.sourceId,
-                number: c.number ?? 1,
+                number: (c.data as { identity?: { index?: number } })?.identity?.index
+                  || (seasonTitleOrder(c.title).numbered ? seasonTitleOrder(c.title).number : c.number) || 1,
               }))}
             />
           </AdminSection>
