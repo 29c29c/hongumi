@@ -1,3 +1,5 @@
+import { archivedCover } from "./cover-archive";
+import { preserveMetadata } from "./preserve";
 import { assertNotBlocked } from "./catalog-management";
 import { normaliseTags } from "./tags";
 import { enqueueCatalog } from "./novels";
@@ -89,7 +91,7 @@ export async function saveDetail(
         seasonId_sourceId: { seasonId: season.id, sourceId: ep.sourceId },
       },
       create: { ...ep, seasonId: season.id },
-      update: ep,
+      update: { ...ep, title: ep.title || undefined, duration: ep.duration || undefined },
     });
   }
   if (fanqieId.safeParse(detail.sourceId).success)
@@ -98,17 +100,17 @@ export async function saveDetail(
     where: { id: season.id },
     data: {
       title: detail.title,
-      summary: detail.summary,
-      cover: detail.cover,
+      summary: detail.summary || previous?.summary || "",
+      cover: await archivedCover(tx, previous?.cover || "", detail.cover),
       producer: detail.producer || previous?.producer || "",
       number:
         !parsed.explicit && previous?.explicitNumber
           ? previous.number
           : parsed.number,
       explicitNumber: parsed.explicit || Boolean(previous?.explicitNumber),
-      episodeCount: detail.episodeCount,
-      sourceStatus: detail.status,
-      metadata: JSON.parse(JSON.stringify(detail.metadata)),
+      episodeCount: Math.max(detail.episodeCount, previous?.episodeCount || 0),
+      sourceStatus: detail.status || previous?.sourceStatus || "",
+      metadata: JSON.parse(JSON.stringify(preserveMetadata(previous?.metadata, detail.metadata))),
       tags: tags.length ? tags : previous?.tags || [],
       syncedAt: new Date(),
       syncError: null,

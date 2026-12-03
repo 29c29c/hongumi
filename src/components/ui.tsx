@@ -1,3 +1,4 @@
+import { displayCoverUrl } from "@/lib/cover-archive";
 import Link from "next/link";
 import { Form, Hidden } from "./form";
 import type { Collection, Episode, Progress, Season } from "@prisma/client";
@@ -31,7 +32,7 @@ export function Empty({ children }: { children: React.ReactNode }) {
     </div>
   );
 }
-export function Cover({
+export async function Cover({
   season,
   small = false,
 }: {
@@ -41,7 +42,7 @@ export function Cover({
   return season.cover ? (
     <img
       className={small ? "cover small" : "cover"}
-      src={season.cover}
+      src={await displayCoverUrl(season.cover)}
       alt={`${season.title}封面`}
       loading="lazy"
       referrerPolicy="no-referrer"

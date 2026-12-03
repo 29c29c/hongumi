@@ -354,3 +354,12 @@ model CatalogBlock {
   createdAt DateTime @default(now())
   @@unique([kind,sourceId])
 }
+
+// Independent of source entries: upstream delisting and record deletion never cascade to archived images.
+model CoverAsset {
+  id String @id
+  sourceUrl String @unique
+  mime String @default("")
+  bytes Bytes?
+  createdAt DateTime @default(now())
+}

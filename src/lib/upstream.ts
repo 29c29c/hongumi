@@ -110,6 +110,9 @@ export async function detailSource(id: string, options: { skipIdentity?: boolean
   const meta = z.record(z.string(), z.unknown()).parse(data.meta);
   if (!Array.isArray(data.episodes)) throw new Error("红果分集响应格式异常");
   const item = sourceItem(meta);
+  if (/已下架|已删除|已失效|资源不存在|作品不存在/.test(string(meta.status))
+    || /^(?:(?:该|本)?(?:作品|短剧|视频|资源))?(?:已下架|已删除|已失效|不存在)[！!。.]?$/.test(item.title.trim()))
+    throw new Error("上游条目已不可用，已保留本地资料");
   if (item.sourceId !== id) throw new Error("红果条目 ID 不一致");
   const episodes = data.episodes.map((ep: Record<string, unknown>) => ({
     sourceId: sourceId.parse(ep.vid),

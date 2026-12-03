@@ -1,3 +1,4 @@
+import { archiveCover, archivedCover } from "./cover-archive";
 import { evaluationsHidden, redactEvaluation } from "./evaluation-privacy";
 import { assertNotBlocked } from "./catalog-management";
 import { randomUUID } from "node:crypto";
@@ -106,11 +107,21 @@ export async function saveNovel(
     async (tx) => {
       await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`novel:${detail.sourceId}`}))::text`;
       await assertNotBlocked(tx, "novel", detail.sourceId);
+      const previous = await tx.novel.findUnique({ where: { sourceId: detail.sourceId } });
+      const cover = await archivedCover(tx, previous?.cover || "", detail.cover);
       const novel = await tx.novel.upsert({
         where: { sourceId: detail.sourceId },
-        create: { ...values, syncedAt: new Date() },
+        create: { ...values, cover, syncedAt: new Date() },
         update: {
           ...values,
+          cover,
+          title: values.title || undefined,
+          sourceStatus: values.sourceStatus || undefined,
+          summary: values.summary || undefined,
+          author: values.author || undefined,
+          latestChapter: values.latestChapter || undefined,
+          chapterCount: Math.max(values.chapterCount, previous?.chapterCount || 0),
+          wordCount: Math.max(values.wordCount, previous?.wordCount || 0),
           tags: values.tags.length ? values.tags : undefined,
           syncedAt: new Date(),
           syncError: null,
@@ -122,7 +133,7 @@ export async function saveNovel(
             novelId_sourceId: { novelId: novel.id, sourceId: chapter.sourceId },
           },
           create: { ...chapter, novelId: novel.id },
-          update: chapter,
+          update: { ...chapter, title: chapter.title || undefined },
         });
       return novel;
     },
@@ -134,6 +145,7 @@ async function runJob(job: {
   sourceId: string;
   novelId: string | null;
 }) {
+  if (job.kind === "cover") { await archiveCover(job.sourceId); return; }
   if (job.kind === "season-sync" || job.kind === "season-discovery") {
     const { importSeason, discoverSeries } = await import("./catalog");
     const existing = await db.season.findUnique({ where: { sourceId: job.sourceId } });

@@ -1,3 +1,5 @@
+import { archiveCover, coverKey, scheduleCoverArchives } from "../../src/lib/cover-archive";
+import { GET as readCover } from "../../src/app/api/covers/[id]/route";
 import { getTimeline } from "../../src/lib/timeline";
 import { evaluationsHidden, publicEvaluationUser } from "../../src/lib/evaluation-privacy";
 import {
@@ -156,7 +158,7 @@ let admin: User,
   episodeId: string;
 before(async () => {
   await db.$executeRawUnsafe(
-    'TRUNCATE "CatalogBlock", "CatalogJob", "Novel", "User", "Invitation", "Series", "Season", "Episode", "Collection", "Progress", "Review", "Subscription", "SeasonCandidate", "Notification", "MailJob", "Session", "AuthToken", "RateLimit", "JobRun" CASCADE',
+    'TRUNCATE "CoverAsset", "CatalogBlock", "CatalogJob", "Novel", "User", "Invitation", "Series", "Season", "Episode", "Collection", "Progress", "Review", "Subscription", "SeasonCandidate", "Notification", "MailJob", "Session", "AuthToken", "RateLimit", "JobRun" CASCADE',
   );
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   process.env.HONGGUO_URL = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -3175,4 +3177,73 @@ test("点击收录只等待完整分集，补全及季度发现持久化到后�
   await execute("admin.catalog.delete", { kind: "season", id: season.id, confirmation: season.title }, admin);
   assert.equal(await db.catalogJob.count({ where: { sourceId: season.sourceId, kind: { in: ["season-sync", "season-discovery"] } } }), 0);
   await assert.rejects(() => execute("import", { sourceId: season.sourceId }, b), /管理员删除/);
+});
+
+
+test("下架/空响应保留元数据、来源、分集和所有个人记录，封面离线上游仍可读取", async () => {
+  identityFixtures = undefined; regressionSearch = false; sourceFail = false;
+  available = [fixture(11001, "下架保留验证第一季", "归档制作")];
+  const initial = await importSeason("test-season-11001", undefined, { discover: false });
+  const episodes = await db.episode.findMany({ where: { seasonId: initial.id }, orderBy: { number: "asc" } });
+  const url = "https://cover.example.invalid/archived.png";
+  await db.$transaction(tx => saveDetail(tx, {
+    sourceId: initial.sourceId, title: initial.title, summary: "完整简介", cover: url,
+    producer: "归档制作", episodeCount: 3, status: "已完结",
+    metadata: { category: ["都市"], identity: { albumId: "retained-album", index: 1 }, source: { provider: "红果", original: "来源原文" } },
+    episodes: episodes.map(e => ({ sourceId: e.sourceId, number: e.number, title: e.title, duration: e.duration })),
+  }, initial.seriesId));
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZsWQAAAAASUVORK5CYII=", "base64");
+  await archiveCover(coverKey(url), async () => png);
+  await execute("collection", { seasonId: initial.id, status: "DOING", rating: 9, comment: "我的私密评价", private: true }, a);
+  await execute("progress", { episodeId: episodes[0].id, watched: true }, a);
+  await execute("episode.comment", { episodeId: episodes[0].id, comment: "我的单集吐槽" }, a);
+  await execute("review", { seasonId: initial.id, title: "我的长评", body: "完整正文" }, a);
+  await db.subscription.create({ data: { userId: a.id, seriesId: initial.seriesId, baselineIds: [initial.sourceId] } });
+  const personal = () => Promise.all([
+    db.collection.findMany({ where: { seasonId: initial.id } }),
+    db.progress.findMany({ where: { episode: { seasonId: initial.id } } }),
+    db.review.findMany({ where: { seasonId: initial.id } }),
+    db.subscription.findMany({ where: { seriesId: initial.seriesId } }),
+    db.timelineEvent.findMany({ where: { seasonId: initial.id }, orderBy: { id: "asc" } }),
+  ]);
+  const before = await personal();
+  await db.$transaction(tx => saveDetail(tx, {
+    sourceId: initial.sourceId, title: initial.title, summary: "", cover: "", producer: "", episodeCount: 1, status: "",
+    metadata: { category: [], identity: null, source: { original: "" } },
+    episodes: [{ sourceId: episodes[0].sourceId, number: 1, title: "", duration: 0 }],
+  }, initial.seriesId));
+  const kept = await db.season.findUniqueOrThrow({ where: { id: initial.id } });
+  assert.equal(kept.cover, url); assert.equal(kept.summary, "完整简介"); assert.equal(kept.episodeCount, 3); assert.equal(kept.sourceStatus, "已完结");
+  assert.deepEqual(kept.tags, ["都市"]);
+  assert.equal((kept.metadata as any).identity.albumId, "retained-album");
+  assert.equal((kept.metadata as any).source.original, "来源原文");
+  assert.deepEqual(await db.episode.findMany({ where: { seasonId: initial.id }, orderBy: { number: "asc" } }), episodes);
+  Object.assign(available[0], { status: "已下架" });
+  await assert.rejects(() => importSeason(initial.sourceId), /已保留本地资料/);
+  assert.deepEqual(await personal(), before);
+  sourceFail = true;
+  try { await assert.rejects(() => importSeason(initial.sourceId), /暂不可用/); }
+  finally { sourceFail = false; }
+  assert.deepEqual(await personal(), before);
+  assert.equal((await db.season.findUniqueOrThrow({ where: { id: initial.id } })).sourceId, initial.sourceId);
+  const cached = await archiveCover(coverKey(url), async () => { throw new Error("上游已下架"); });
+  assert.deepEqual(Buffer.from(cached.bytes!), png);
+  const response = await readCover(new Request("http://test"), { params: Promise.resolve({ id: coverKey(url) }) });
+  assert.equal(response.status, 200); assert.equal(response.headers.get("content-type"), "image/png");
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), png);
+  // Independent image rows survive even explicit deletion of the source entry.
+  await execute("admin.catalog.delete", { kind: "season", id: initial.id, confirmation: initial.title }, admin);
+  assert.ok((await db.coverAsset.findUniqueOrThrow({ where: { id: coverKey(url) } })).bytes);
+});
+
+test("旧封面批量补存幂等，图片错误不写缓存，已归档封面不被新失效地址替换", async () => {
+  const season = await db.season.create({ data: { sourceId: "archive-old", title: "旧封面", series: { create: { title: "旧封面", normalizedTitle: "旧封面" } }, cover: "https://cover.example.invalid/old.png" } });
+  await scheduleCoverArchives(); await scheduleCoverArchives();
+  const id = coverKey(season.cover);
+  assert.equal(await db.catalogJob.count({ where: { key: `cover:${id}` } }), 1);
+  await assert.rejects(() => archiveCover(id, async () => Buffer.from("<html>作品已下架</html>")), /图片格式/);
+  assert.equal((await db.coverAsset.findUniqueOrThrow({ where: { id } })).bytes, null);
+  await archiveCover(id, async () => Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZsWQAAAAASUVORK5CYII=", "base64"));
+  await db.$transaction(tx => saveDetail(tx, { sourceId: season.sourceId, title: season.title, cover: "https://cover.example.invalid/replaced.png", summary: "", producer: "", episodeCount: 0, episodes: [], status: "", metadata: {} }, season.seriesId));
+  assert.equal((await db.season.findUniqueOrThrow({ where: { id: season.id } })).cover, season.cover);
 });

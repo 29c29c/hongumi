@@ -1,3 +1,4 @@
+import { displayCoverUrl } from "@/lib/cover-archive";
 import Link from "next/link";
 import { currentUser } from "@/lib/auth";
 import { db } from "@/lib/db";
@@ -91,7 +92,7 @@ export default async function Home() {
           >
             {recent.length ? (
               <div className="poster-shelf">
-                {recent.map((s) => (
+                {recent.map(async (s) => (
                   <Link
                     key={s.id}
                     href={`/subject/${s.id}`}
@@ -99,7 +100,7 @@ export default async function Home() {
                   >
                     {s.cover ? (
                       <img
-                        src={s.cover}
+                        src={await displayCoverUrl(s.cover)}
                         alt={`${s.title}封面`}
                         loading="lazy"
                         referrerPolicy="no-referrer"
