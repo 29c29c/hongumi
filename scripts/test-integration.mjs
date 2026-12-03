@@ -22,7 +22,7 @@ await client.end();
 const env = { ...process.env, DATABASE_URL: url };
 for (const args of [
   ["prisma", "migrate", "deploy"],
-  ["tsx", "--test", "--test-concurrency=1", "tests/integration/core.test.ts"],
+  ["tsx", "--test", "--test-concurrency=1", "tests/integration/core.test.ts", "tests/integration/hongguo-account.test.ts"],
 ]) {
   const result = spawnSync("npx", args, { stdio: "inherit", env });
   if (result.status !== 0) process.exit(result.status || 1);

@@ -45,3 +45,11 @@
 更新仍需同时重建 `hongguo`、`web` 和 `worker`，仅更新 Web 无法修复源服务的嵌套卡片和分享解析。无需数据库迁移；已收错的个人收藏不自动迁移。
 
 本次官网搜索策略只需重建 `web`、`worker`：`docker compose up -d --build web worker`；如果尚未部署前一版嵌套卡片／分享修正，仍需一并重建 `hongguo`。
+
+## 红果账号只读同步
+
+新增 `account-sign.cjs`，通过固定版本数据源的 `pure-sign.signPlaybackV5` 为固定的账号资料、视频收藏、预约和爱心列表路径签名。`POST /account-sign` 使用原有内部 API-key 鉴权，只接收设备参数、动作和分页游标，禁止任意 URL 和账号写入；个人 Cookie / token 不进入数据源。更新时须同时重建 `hongguo`、`web`、`worker`。
+
+扫码协议字段参考 [dddmiku/hongguo-tv 的扫码报告](https://github.com/dddmiku/hongguo-tv/blob/main/docs/2026-11-09_%E5%8D%8F%E8%AE%AE-TV%E6%89%AB%E7%A0%81%E7%99%BB%E5%BD%95-report.md)，列表字段参考 [tsukiyo-zero/hongguoTV 的账号说明](https://github.com/tsukiyo-zero/hongguoTV/blob/main/docs/ACCOUNT_SYNC.md)与 `CloudAccount.kt`；这些是协议观察参考，未复制其客户端实现。爱心路径及参数参考固定版本内 `thl-sign.js` 的 `buildAccountRequest('likedVideos')`。
+
+实现会拒绝无法确认结构的响应；无明确 `has_more` 或完整总数证据时只合并读取到的作品并标记 PARTIAL，不移除旧成员关系。爱心必须包含明确的整剧 `series_id`，裸 object_id / vid 不作作品 ID，无法映射时计入未识别数量。待上线 `item_id` 使用 `reservation:` 命名空间，仅用于私密片单，不提交正式收录。账号列表接口和签名组合仍需在实际部署环境、真实账号下确认；自动化 fixture 通过不能视为三类真实片单验收。

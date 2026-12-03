@@ -1,3 +1,4 @@
+import { featureEnabled } from "./hongguo-account-rules";
 import { archiveCover, archivedCover } from "./cover-archive";
 import { evaluationsHidden, redactEvaluation } from "./evaluation-privacy";
 import { assertNotBlocked } from "./catalog-management";
@@ -251,7 +252,12 @@ export async function processCatalogJobs(limit = 3) {
     });
     if (!claimed) break;
     try {
-      await runJob(claimed);
+      if (featureEnabled()) {
+        // Account imports enqueue original/novel follow-ups here. Share the account
+        // request budget instead of running a second independent metadata queue.
+        const { pacedAccount } = await import("./hongguo-account-source");
+        await pacedAccount("catalog", () => runJob(claimed));
+      } else await runJob(claimed);
       await db.catalogJob.updateMany({
         where: { id: claimed.id, status: `RUNNING:${token}` },
         data: { status: "DONE", lockedUntil: null, error: null },

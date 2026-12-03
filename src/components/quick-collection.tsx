@@ -10,12 +10,14 @@ export default function QuickCollection({
   title,
   status,
   isPrivate,
+  onSaved,
 }: {
   type: "season" | "novel";
   id: string;
   title: string;
   status?: WatchStatus;
   isPrivate: boolean;
+  onSaved?: () => Promise<void>;
 }) {
   const [state, action, pending] = useActionState(submit, {}),
     [open, setOpen] = useState(false),
@@ -30,8 +32,11 @@ export default function QuickCollection({
     setOpen(true);
   }
   useEffect(() => {
-    if (state.message) setOpen(false);
-  }, [state]);
+    if (state.message) {
+      setOpen(false);
+      void onSaved?.().catch(() => {});
+    }
+  }, [state, onSaved]);
   useEffect(() => {
     if (!open) return;
     const close = (event: PointerEvent) => {

@@ -43,6 +43,8 @@ model User {
   novelProgress NovelProgress[]
   novelReviews NovelReview[]
   timeline TimelineEvent[]
+  hongguoBinding HongguoBinding?
+  hongguoQr HongguoQr[]
 }
 model Session {
   hash String @id
@@ -362,4 +364,91 @@ model CoverAsset {
   mime String @default("")
   bytes Bytes?
   createdAt DateTime @default(now())
+}
+
+model HongguoBinding {
+  id String @id @default(cuid())
+  userId String @unique
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  uid String
+  name String
+  credentials String
+  status String @default("ACTIVE")
+  lastRequestedAt DateTime @default(dbgenerated("(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')"))
+  createdAt DateTime @default(dbgenerated("(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')"))
+  members HongguoMember[]
+  jobs HongguoJob[]
+}
+model HongguoQr {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  status String @default("CREATING")
+  context String @default("")
+  image String @default("")
+  error String?
+  expiresAt DateTime
+  availableAt DateTime @default(dbgenerated("(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')"))
+  lockedUntil DateTime?
+  lease String?
+  attempts Int @default(0)
+  createdAt DateTime @default(dbgenerated("(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')"))
+  @@index([status, availableAt])
+}
+model HongguoMember {
+  id String @id @default(cuid())
+  bindingId String
+  binding HongguoBinding @relation(fields: [bindingId], references: [id], onDelete: Cascade)
+  category String
+  sourceId String
+  title String
+  cover String @default("")
+  summary String @default("")
+  episodeCount Int @default(0)
+  online Boolean @default(true)
+  syncedAt DateTime @default(dbgenerated("(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')"))
+  @@unique([bindingId, category, sourceId])
+  @@index([bindingId, sourceId])
+}
+model HongguoJob {
+  id String @id @default(cuid())
+  bindingId String
+  binding HongguoBinding @relation(fields: [bindingId], references: [id], onDelete: Cascade)
+  kind String
+  category String @default("")
+  status String @default("PENDING")
+  cursor String @default("0")
+  phase Int @default(0)
+  staged Json @default("[]")
+  seen String[] @default([])
+  partial Boolean @default(false)
+  unresolved Int @default(0)
+  pages Int @default(0)
+  attempts Int @default(0)
+  error String?
+  availableAt DateTime @default(dbgenerated("(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')"))
+  lockedUntil DateTime?
+  lease String?
+  createdAt DateTime @default(dbgenerated("(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')"))
+  updatedAt DateTime @updatedAt
+  items HongguoImportItem[]
+  @@index([status, availableAt])
+  @@index([bindingId, kind, category, createdAt])
+}
+model HongguoImportItem {
+  id String @id @default(cuid())
+  jobId String
+  job HongguoJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  sourceId String
+  title String
+  status String @default("PENDING")
+  seasonId String?
+  error String?
+  @@unique([jobId, sourceId])
+}
+model HongguoGate {
+  key String @id
+  nextAt DateTime @default(dbgenerated("(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')"))
+  lockedUntil DateTime?
+  lease String?
 }

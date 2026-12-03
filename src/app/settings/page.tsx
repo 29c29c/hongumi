@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { currentUser } from "@/lib/auth";
 import { Form } from "@/components/form";
@@ -11,6 +12,7 @@ export default async function Settings() {
         <h1>账户设置</h1>
       </div>
       <div className="narrow">
+        <Section title="红果账号与片单"><p>扫码绑定红果账号，同步收藏、预约和爱心，并挑选短剧收录到本站。</p><Link href="/hongguo">管理红果账号与片单 →</Link></Section>
         <Section title="个人说明">
           <Form command="profile.bio">
             <label>

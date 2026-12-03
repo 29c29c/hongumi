@@ -1,0 +1,472 @@
+import "dotenv/config";
+import { before, after, test } from "node:test";
+import assert from "node:assert/strict";
+import { NextRequest } from "next/server";
+import { db } from "../../src/lib/db";
+import { newSession, SESSION_COOKIE } from "../../src/lib/auth";
+import {
+  AccountError,
+  encryptAccount,
+} from "../../src/lib/hongguo-account-rules";
+import {
+  startQr,
+  cancelQr,
+  unbindHongguo,
+  requestHongguoSync,
+  requestHongguoImport,
+  processHongguoJobs,
+  hongguoLibrary,
+  hongguoAccountState,
+  type AccountAdapter,
+} from "../../src/lib/hongguo-account";
+import { GET, POST } from "../../src/app/api/hongguo/[...path]/route";
+if (!process.env.DATABASE_URL?.split("?")[0].endsWith("_test"))
+  throw new Error("Dedicated _test DB required");
+const sid = "9904293880799185982",
+  other = "9904293880799185983";
+let alice: string, bob: string, token: string;
+const item = (sourceId = sid) => ({
+  sourceId,
+  title: "账号片单测试短剧",
+  summary: "同步测试",
+  cover: "",
+  episodeCount: 1,
+  online: true,
+});
+const credentials = {
+  cookies: [],
+  token: "private-test-token",
+  device: {
+    device_id: "123456789012345",
+    iid: "123456789012346",
+    cdid: "12345678-1234-1234-1234-123456789012",
+  },
+};
+const adapter: AccountAdapter = {
+  createQr: async () => ({
+    context: { ...credentials, qrToken: "secret-qr-token" },
+    image: "data:image/png;base64,aW1hZ2U=",
+    expiresAt: new Date(Date.now() + 120000),
+  }),
+  pollQr: async (context) => ({ state: "confirmed", context }),
+  verify: async () => ({
+    uid: "12345678901234",
+    name: "测试红果账号",
+    credentials,
+  }),
+  page: async (_c, _u, category, _cursor, online) => ({
+    items: category === "reservation" && !online ? [] : [item()],
+    next: null,
+    complete: true,
+    unresolved: 0,
+  }),
+  pace: async (_uid, fn) => fn(),
+  detail: async (sourceId) => ({
+    ...item(sourceId),
+    producer: "",
+    status: "",
+    metadata: {},
+    episodes: [
+      {
+        sourceId: "9904293880799185999",
+        number: 1,
+        title: "第一集",
+        duration: 0,
+      },
+    ],
+  }),
+};
+async function ready() {
+  await db.hongguoJob.updateMany({
+    where: {
+      binding: { userId: alice },
+      status: { in: ["PENDING", "RUNNING"] },
+    },
+    data: { availableAt: new Date(0) },
+  });
+  await db.hongguoQr.updateMany({
+    where: { userId: alice },
+    data: { availableAt: new Date(0) },
+  });
+}
+async function step(a = adapter) {
+  await ready();
+  await processHongguoJobs(a);
+}
+async function drain(a = adapter) {
+  for (let n = 0; n < 30; n++) {
+    await step(a);
+    const count = await db.hongguoJob.count({
+      where: {
+        binding: { userId: alice },
+        status: { in: ["PENDING", "RUNNING"] },
+      },
+    });
+    if (!count) return;
+  }
+  throw new Error("fixture jobs did not drain");
+}
+async function bind() {
+  const qr = await startQr(alice);
+  await step();
+  await step();
+  assert.equal(
+    (await db.hongguoQr.findUniqueOrThrow({ where: { id: qr.operationId } }))
+      .status,
+    "BOUND",
+  );
+  await drain();
+  return db.hongguoBinding.findUniqueOrThrow({ where: { userId: alice } });
+}
+async function sync(a = adapter) {
+  await db.hongguoBinding.update({
+    where: { userId: alice },
+    data: { lastRequestedAt: new Date(0) },
+  });
+  await requestHongguoSync(alice);
+  await drain(a);
+}
+before(async () => {
+  await db.season.deleteMany({ where: { sourceId: { in: [sid, other] } } });
+  await db.catalogJob.deleteMany({ where: { sourceId: { in: [sid, other] } } });
+  process.env.HONGGUO_ACCOUNT_ENABLED = "true";
+  process.env.HONGGUO_ACCOUNT_KEY = "ab".repeat(32);
+  await db.user.deleteMany({
+    where: { username: { in: ["hg-test-alice", "hg-test-bob"] } },
+  });
+  alice = (
+    await db.user.create({
+      data: {
+        username: "hg-test-alice",
+        email: "hg-alice@test.invalid",
+        passwordHash: "fixture",
+        verifiedAt: new Date(),
+      },
+    })
+  ).id;
+  bob = (
+    await db.user.create({
+      data: {
+        username: "hg-test-bob",
+        email: "hg-bob@test.invalid",
+        passwordHash: "fixture",
+        verifiedAt: new Date(),
+      },
+    })
+  ).id;
+  token = (await newSession(bob)).token;
+});
+after(async () => {
+  await db.user.deleteMany({ where: { id: { in: [alice, bob] } } });
+  await db.$disconnect();
+});
+test("扫码后首次同步三类，数据库按作品去重并保留分类，多次浏览不访问来源", async () => {
+  const binding = await bind();
+  assert.ok(!binding.credentials.includes("private-test-token"));
+  assert.equal(
+    await db.hongguoMember.count({ where: { bindingId: binding.id } }),
+    3,
+  );
+  const library = await hongguoLibrary(alice, { catalogued: "no" });
+  assert.equal(library.total, 1);
+  assert.deepEqual([...library.rows[0].categories].sort(), [
+    "favorite",
+    "like",
+    "reservation",
+  ]);
+  assert.equal((await hongguoLibrary(bob, { catalogued: "no" })).total, 0);
+  const state = await hongguoAccountState(alice);
+  assert.equal(state.sync?.filter((s) => s.status === "DONE").length, 3);
+  assert.ok(!JSON.stringify(state).includes("private-test-token"));
+  await assert.rejects(() => requestHongguoSync(alice), /5 分钟/);
+});
+test("分类失败保留旧快照，完整空快照可移除分类；不完整快照仅合并", async () => {
+  await sync({
+    ...adapter,
+    page: async (c, u, cat, cur, on) =>
+      cat === "favorite"
+        ? { items: [item(other)], next: null, complete: false, unresolved: 0 }
+        : cat === "like"
+          ? { items: [], next: null, complete: true, unresolved: 0 }
+          : Promise.reject(new AccountError("FORMAT", "预约接口不可用")),
+  });
+  const rows = await hongguoLibrary(alice, { catalogued: "no" });
+  assert.equal(rows.total, 2);
+  const state = await hongguoAccountState(alice);
+  assert.equal(
+    state.sync?.find((s) => s.category === "favorite")?.status,
+    "PARTIAL",
+  );
+  assert.equal(
+    state.sync?.find((s) => s.category === "reservation")?.status,
+    "FAILED",
+  );
+  assert.equal(
+    (await hongguoLibrary(alice, { catalogued: "no", category: "like" })).total,
+    0,
+  );
+  assert.equal(
+    (await hongguoLibrary(alice, { catalogued: "no", category: "reservation" }))
+      .total,
+    1,
+  );
+});
+test("异常重复页不会覆盖旧片单，失效租约恢复继续处理", async () => {
+  await db.hongguoBinding.update({
+    where: { userId: alice },
+    data: { lastRequestedAt: new Date(0) },
+  });
+  await requestHongguoSync(alice);
+  await db.hongguoJob.updateMany({
+    where: { binding: { userId: alice }, status: "PENDING" },
+    data: { status: "RUNNING", lease: "expired", lockedUntil: new Date(0) },
+  });
+  await drain({
+    ...adapter,
+    page: async () => ({
+      items: [item(other)],
+      next: "20",
+      complete: false,
+      unresolved: 0,
+    }),
+  });
+  assert.equal(
+    (await hongguoLibrary(alice, { catalogued: "no", category: "reservation" }))
+      .total,
+    1,
+  );
+  assert.equal(
+    (await hongguoAccountState(alice)).sync?.filter(
+      (s) => s.status === "FAILED",
+    ).length,
+    3,
+  );
+});
+test("读取接口按用户归属鉴权，GET 不轮询上游；写请求拒绝跨站", async () => {
+  const request = (url: string) =>
+    new NextRequest(`http://localhost:3000/api/hongguo/${url}`, {
+      headers: { cookie: `${SESSION_COOKIE}=${token}` },
+    });
+  const params = (path: string[]) => ({ params: Promise.resolve({ path }) });
+  const latest = await db.hongguoJob.findFirstOrThrow({
+    where: { binding: { userId: alice } },
+  });
+  assert.equal(
+    (await GET(request(`jobs/${latest.id}`), params(["jobs", latest.id])))
+      .status,
+    404,
+  );
+  assert.equal(
+    (
+      await GET(
+        new NextRequest("http://localhost/api/hongguo/account"),
+        params(["account"]),
+      )
+    ).status,
+    401,
+  );
+  assert.equal(
+    (
+      await POST(
+        new NextRequest("http://localhost:3000/api/hongguo/unbind", {
+          method: "POST",
+          headers: {
+            cookie: `${SESSION_COOKIE}=${token}`,
+            Origin: "https://evil.example",
+            "Content-Type": "application/json",
+          },
+          body: "{}",
+        }),
+        params(["unbind"]),
+      )
+    ).status,
+    403,
+  );
+});
+test("批量收录后台导入完整分集，不创建个人收藏或季度发现；重复提交返回在途任务", async () => {
+  await sync();
+  const rows = await hongguoLibrary(alice, { catalogued: "no" });
+  await assert.rejects(
+    () => requestHongguoImport(bob, [rows.rows[0].id]),
+    /绑定/,
+  );
+  const first = await requestHongguoImport(alice, [rows.rows[0].id]);
+  const again = await requestHongguoImport(alice, [rows.rows[0].id]);
+  assert.equal(first.jobId, again.jobId);
+  await drain();
+  const season = await db.season.findUniqueOrThrow({
+    where: { sourceId: sid },
+  });
+  assert.equal(await db.episode.count({ where: { seasonId: season.id } }), 1);
+  assert.equal(
+    await db.collection.count({ where: { seasonId: season.id } }),
+    0,
+  );
+  assert.equal(
+    await db.catalogJob.count({
+      where: {
+        sourceId: sid,
+        kind: { in: ["season-sync", "season-discovery"] },
+      },
+    }),
+    0,
+  );
+  assert.equal((await hongguoLibrary(alice, { catalogued: "yes" })).total, 1);
+});
+test("待上线与管理员屏蔽不能绕过收录，风险响应暂停同步", async () => {
+  await sync({
+    ...adapter,
+    page: async (_c, _u, category) => ({
+      items: [{ ...item(other), online: category !== "reservation" }],
+      next: null,
+      complete: true,
+      unresolved: 0,
+    }),
+  });
+  const binding = await db.hongguoBinding.findUniqueOrThrow({
+    where: { userId: alice },
+  });
+  const reserved = await db.hongguoMember.findFirstOrThrow({
+    where: { bindingId: binding.id, category: "reservation" },
+  });
+  await assert.rejects(
+    () => requestHongguoImport(alice, [reserved.id]),
+    /待上线/,
+  );
+  const favorite = await db.hongguoMember.findFirstOrThrow({
+    where: { bindingId: binding.id, category: "favorite" },
+  });
+  await db.catalogBlock.create({
+    data: { kind: "season", sourceId: other, title: "屏蔽测试" },
+  });
+  await assert.rejects(
+    () => requestHongguoImport(alice, [favorite.id]),
+    /屏蔽/,
+  );
+  await db.catalogBlock.deleteMany({ where: { sourceId: other } });
+  await sync({
+    ...adapter,
+    page: async () => {
+      throw new AccountError("RISK", "需要验证");
+    },
+  });
+  assert.equal(
+    (await db.hongguoBinding.findUniqueOrThrow({ where: { userId: alice } }))
+      .status,
+    "RESTRICTED",
+  );
+  assert.equal(
+    await db.hongguoJob.count({
+      where: { bindingId: binding.id, status: "PAUSED" },
+    }),
+    3,
+  );
+});
+test("取消后的扫码确认无法换绑；解绑清除快照而保留公共条目", async () => {
+  const q = await startQr(alice);
+  await step();
+  const current = (
+    await db.hongguoBinding.findUniqueOrThrow({ where: { userId: alice } })
+  ).id;
+  await step({
+    ...adapter,
+    verify: async (c) => {
+      await cancelQr(alice, q.operationId);
+      return adapter.verify(c);
+    },
+  });
+  assert.equal(
+    (await db.hongguoBinding.findUniqueOrThrow({ where: { userId: alice } }))
+      .id,
+    current,
+  );
+  await unbindHongguo(alice);
+  assert.equal((await hongguoLibrary(alice, { catalogued: "no" })).total, 0);
+  assert.ok(await db.season.findUnique({ where: { sourceId: sid } }));
+});
+test("收录详情请求期间解绑，迟到结果不入库", async () => {
+  await bind();
+  await sync({
+    ...adapter,
+    page: async () => ({
+      items: [item(other)],
+      next: null,
+      complete: true,
+      unresolved: 0,
+    }),
+  });
+  const member = (await hongguoLibrary(alice, { catalogued: "no" })).rows[0];
+  await requestHongguoImport(alice, [member.id]);
+  await step({
+    ...adapter,
+    detail: async (id) => {
+      await unbindHongguo(alice);
+      return adapter.detail(id);
+    },
+  });
+  assert.equal(await db.season.count({ where: { sourceId: other } }), 0);
+});
+
+test("只读片单分页、跨类过滤；换绑后旧账号不会出现在新快照", async () => {
+  const binding = await bind();
+  await db.hongguoMember.createMany({
+    data: Array.from({ length: 23 }, (_, i) => ({
+      bindingId: binding.id,
+      category: "favorite",
+      sourceId: `990429388079918${6100 + i}`,
+      title: `分页测试 ${i}`,
+      online: true,
+    })),
+  });
+  const first = await hongguoLibrary(alice, {
+      catalogued: "no",
+      category: "favorite",
+    }),
+    second = await hongguoLibrary(alice, {
+      catalogued: "no",
+      category: "favorite",
+      page: "2",
+    });
+  assert.equal(first.rows.length, 20);
+  assert.equal(second.rows.length, 3);
+  assert.equal(first.pages, 2);
+  assert.equal(
+    new Set([...first.rows, ...second.rows].map((r) => r.sourceId)).size,
+    23,
+  );
+  const search = await hongguoLibrary(alice, {
+    catalogued: "no",
+    category: "favorite",
+    q: "分页测试 22",
+  });
+  assert.equal(search.total, 1);
+  await unbindHongguo(alice);
+});
+
+test("全站数据库请求租约串行执行，限流后不再请求来源", async () => {
+  const { pacedAccount } = await import("../../src/lib/hongguo-account-source");
+  let active = 0,
+    max = 0,
+    requests = 0;
+  const action = () =>
+    pacedAccount("fixture-uid", async () => {
+      active++;
+      max = Math.max(max, active);
+      requests++;
+      await new Promise((r) => setTimeout(r, 20));
+      active--;
+    });
+  await Promise.all([action(), action()]);
+  assert.equal(max, 1);
+  assert.equal(requests, 2);
+  await assert.rejects(
+    () =>
+      pacedAccount("fixture-uid", async () => {
+        throw new AccountError("RATE", "冷却", 120000);
+      }),
+    /冷却/,
+  );
+  await assert.rejects(action, /冷却/);
+  assert.equal(requests, 2);
+  await db.hongguoGate.deleteMany();
+});

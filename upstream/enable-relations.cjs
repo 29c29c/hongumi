@@ -85,3 +85,15 @@ patch("server/src/service/share-link.js", "hongumi-share-video-series-id", (s) =
     "  // hongumi-share-video-series-id: current App share pages use this explicit drama ID.\n  for (const k of ['series_id', 'video_series_id', 'book_id']) {")
     .replace("Safeguards.cacheKey('hongumi-sharelink-v2',", "Safeguards.cacheKey('hongumi-sharelink-v3',"),
 );
+
+// hongumi-account-sign: stateless signer; accepts device parameters, never credentials.
+fs.copyFileSync(path.join(__dirname, "account-sign.cjs"), path.join(root, "server/src/service/hongumi-account-sign.cjs"));
+patch("server/src/server.js", "hongumi-account-sign", s => s.replace(
+  "    if (method === 'GET' && pathname === '/seasons') {",
+  `    // hongumi-account-sign (internal API-key authentication)
+    if (method === 'POST' && pathname === '/account-sign') {
+      const payload = await readJson(req);
+      Res.json(req,res,200,require('./service/hongumi-account-sign.cjs')(payload)); return;
+    }
+    if (method === 'GET' && pathname === '/seasons') {`
+));

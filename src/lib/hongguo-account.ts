@@ -1,0 +1,785 @@
+import { randomUUID } from "node:crypto";
+import { Prisma } from "@prisma/client";
+import type { HongguoJob } from "@prisma/client";
+import { db, type Tx } from "./db";
+import { detailSource } from "./upstream";
+import { saveDetail } from "./catalog";
+import {
+  categories,
+  AccountError,
+  decryptAccount,
+  encryptAccount,
+  featureEnabled,
+  safeAccountError,
+  type Category,
+  type LibraryItem,
+} from "./hongguo-account-rules";
+import {
+  createOfficialQr,
+  pollOfficialQr,
+  verifyOfficialAccount,
+  readAccountPage,
+  pacedAccount,
+  type Credentials,
+  type QrContext,
+} from "./hongguo-account-source";
+const active = ["PENDING", "RUNNING"];
+export function requireHongguo() {
+  if (!featureEnabled())
+    throw new AccountError("FORMAT", "红果账号功能尚未启用");
+}
+async function lockUser(tx: Tx, userId: string) {
+  await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`hg-user:${userId}`}))::text`;
+}
+export async function startQr(userId: string) {
+  requireHongguo();
+  encryptAccount({}, userId); // fail before creating an operation when key is missing
+  return db.$transaction(async (tx) => {
+    await lockUser(tx, userId);
+    const recent = await tx.hongguoQr.count({
+      where: { userId, createdAt: { gt: new Date(Date.now() - 60000) } },
+    });
+    if (recent >= 3)
+      throw new AccountError("RATE", "二维码申请过于频繁，请稍后重试");
+    await tx.hongguoQr.updateMany({
+      where: {
+        userId,
+        status: { in: ["CREATING", "WAITING", "SCANNED", "VERIFYING"] },
+      },
+      data: {
+        status: "CANCELLED",
+        context: "",
+        image: "",
+        lease: null,
+        lockedUntil: null,
+      },
+    });
+    const q = await tx.hongguoQr.create({
+      data: { userId, expiresAt: new Date(Date.now() + 300000) },
+    });
+    return { operationId: q.id };
+  });
+}
+export async function cancelQr(userId: string, id: string) {
+  await db.$transaction(async (tx) => {
+    await lockUser(tx, userId);
+    await tx.hongguoQr.updateMany({
+      where: {
+        id,
+        userId,
+        status: { in: ["CREATING", "WAITING", "SCANNED", "VERIFYING"] },
+      },
+      data: {
+        status: "CANCELLED",
+        context: "",
+        image: "",
+        lease: null,
+        lockedUntil: null,
+      },
+    });
+  });
+  return { message: "已取消扫码" };
+}
+export async function unbindHongguo(userId: string) {
+  await db.$transaction(async (tx) => {
+    await lockUser(tx, userId);
+    await tx.hongguoQr.deleteMany({ where: { userId } });
+    await tx.hongguoBinding.deleteMany({ where: { userId } });
+  });
+  return { message: "已解绑，旧授权及同步片单已清除，本站条目与个人收藏保留" };
+}
+async function enqueueSync(tx: Tx, bindingId: string) {
+  await tx.hongguoJob.createMany({
+    data: categories.map((category) => ({ bindingId, kind: "SYNC", category })),
+  });
+}
+export async function requestHongguoSync(userId: string) {
+  requireHongguo();
+  return db.$transaction(async (tx) => {
+    await lockUser(tx, userId);
+    const binding = await tx.hongguoBinding.findUnique({ where: { userId } });
+    if (!binding) throw new AccountError("AUTH", "请先绑定红果账号");
+    const running = await tx.hongguoJob.findMany({
+      where: { bindingId: binding.id, kind: "SYNC", status: { in: active } },
+      select: { id: true },
+    });
+    if (running.length)
+      return { jobIds: running.map((j) => j.id), message: "同步任务正在执行" };
+    if (binding.status !== "ACTIVE")
+      throw new AccountError("AUTH", "红果授权已暂停，请重新扫码授权");
+    if (binding.lastRequestedAt.getTime() + 300000 > Date.now())
+      throw new AccountError("RATE", "两次手动同步至少间隔 5 分钟");
+    await tx.hongguoBinding.update({
+      where: { id: binding.id },
+      data: { lastRequestedAt: new Date() },
+    });
+    await enqueueSync(tx, binding.id);
+    return { message: "已提交同步任务" };
+  });
+}
+export async function requestHongguoImport(
+  userId: string,
+  memberIds: string[],
+) {
+  requireHongguo();
+  const unique = [...new Set(memberIds)];
+  if (!unique.length || unique.length > 50)
+    throw new AccountError("FORMAT", "每批请选择 1–50 部短剧");
+  return db.$transaction(async (tx) => {
+    await lockUser(tx, userId);
+    const binding = await tx.hongguoBinding.findUnique({ where: { userId } });
+    if (!binding) throw new AccountError("AUTH", "请先绑定红果账号");
+    const members = await tx.hongguoMember.findMany({
+      where: { bindingId: binding.id, id: { in: unique } },
+    });
+    if (members.length !== unique.length)
+      throw new AccountError(
+        "FORMAT",
+        "片单记录已变化或无权访问，请刷新后重选",
+      );
+    if (members.some((m) => !m.online || !/^[1-9]\d{7,29}$/.test(m.sourceId)))
+      throw new AccountError("FORMAT", "待上线作品暂不能收录");
+    const sourceIds = [...new Set(members.map((m) => m.sourceId))];
+    if (
+      await tx.catalogBlock.count({
+        where: { kind: "season", sourceId: { in: sourceIds } },
+      })
+    )
+      throw new AccountError(
+        "FORMAT",
+        "选择中包含管理员屏蔽作品，请取消勾选后重试",
+      );
+    const existing = await tx.hongguoJob.findFirst({
+      where: { bindingId: binding.id, kind: "IMPORT", status: { in: active } },
+    });
+    if (existing)
+      return {
+        jobId: existing.id,
+        message: "已有批量收录任务，请等待完成后再提交",
+      };
+    const quotaKey = `hg-import:${userId}:${Math.floor(Date.now() / 3600000)}`;
+    const quota = await tx.rateLimit.upsert({
+      where: { key: quotaKey },
+      create: {
+        key: quotaKey,
+        count: sourceIds.length,
+        expiresAt: new Date(Date.now() + 3600000),
+      },
+      update: { count: { increment: sourceIds.length } },
+    });
+    if (quota.count > 200)
+      throw new AccountError("RATE", "批量收录每小时最多 200 部，请稍后重试");
+    const job = await tx.hongguoJob.create({
+      data: {
+        bindingId: binding.id,
+        kind: "IMPORT",
+        items: {
+          create: sourceIds.map((sourceId) => ({
+            sourceId,
+            title: members.find((m) => m.sourceId === sourceId)!.title,
+          })),
+        },
+      },
+    });
+    return { jobId: job.id, message: "已加入后台收录队列" };
+  });
+}
+export async function retryHongguoImport(userId: string, jobId: string) {
+  const job = await db.hongguoJob.findFirst({
+    where: { id: jobId, kind: "IMPORT", binding: { userId } },
+    include: { items: { where: { status: { in: ["FAILED", "PENDING"] } } } },
+  });
+  if (!job || active.includes(job.status))
+    throw new AccountError("FORMAT", "没有可重试的失败任务");
+  const rows = await db.hongguoMember.findMany({
+    where: {
+      bindingId: job.bindingId,
+      sourceId: { in: job.items.map((i) => i.sourceId) },
+    },
+  });
+  const seen = new Set<string>();
+  return requestHongguoImport(
+    userId,
+    rows
+      .filter((r) => !seen.has(r.sourceId) && !!seen.add(r.sourceId))
+      .map((r) => r.id),
+  );
+}
+export async function hongguoAccountState(userId: string) {
+  const b = await db.hongguoBinding.findUnique({
+    where: { userId },
+    select: { id: true, name: true, status: true, lastRequestedAt: true },
+  });
+  if (!b) return { enabled: featureEnabled(), binding: null, jobs: [] };
+  const jobs = await db.hongguoJob.findMany({
+    where: { bindingId: b.id },
+    orderBy: { createdAt: "desc" },
+    take: 20,
+    select: {
+      id: true,
+      kind: true,
+      category: true,
+      status: true,
+      pages: true,
+      unresolved: true,
+      error: true,
+      createdAt: true,
+      updatedAt: true,
+      items: {
+        select: {
+          id: true,
+          sourceId: true,
+          title: true,
+          status: true,
+          seasonId: true,
+          error: true,
+        },
+      },
+    },
+  });
+  const sync = await Promise.all(
+    categories.map(async (category) => {
+      const latest = await db.hongguoJob.findFirst({
+        where: { bindingId: b.id, kind: "SYNC", category },
+        orderBy: { createdAt: "desc" },
+        select: {
+          id: true,
+          status: true,
+          error: true,
+          unresolved: true,
+          pages: true,
+        },
+      });
+      const lastSuccess = await db.hongguoJob.findFirst({
+        where: { bindingId: b.id, kind: "SYNC", category, status: "DONE" },
+        orderBy: { updatedAt: "desc" },
+        select: { updatedAt: true },
+      });
+      return {
+        category,
+        ...latest,
+        lastSuccessAt: lastSuccess?.updatedAt || null,
+      };
+    }),
+  );
+  return { enabled: featureEnabled(), binding: b, jobs, sync };
+}
+export async function hongguoLibrary(
+  userId: string,
+  input: { catalogued?: string; category?: string; q?: string; page?: string },
+) {
+  const b = await db.hongguoBinding.findUnique({
+    where: { userId },
+    select: { id: true },
+  });
+  if (!b) return { rows: [], total: 0, page: 1, pages: 1 };
+  const cat = categories.includes(input.category as Category)
+      ? input.category
+      : "all",
+    q = (input.q || "").trim().slice(0, 120),
+    catalogued = input.catalogued !== "no";
+  const condition = Prisma.sql`m."bindingId"=${b.id} ${cat !== "all" ? Prisma.sql`AND m.category=${cat}` : Prisma.empty} ${q ? Prisma.sql`AND strpos(lower(COALESCE(s.title,m.title)),lower(${q}))>0` : Prisma.empty} AND ${catalogued ? Prisma.sql`s.id IS NOT NULL` : Prisma.sql`s.id IS NULL`}`;
+  const [count] = await db.$queryRaw<
+    { total: number }[]
+  >`SELECT COUNT(DISTINCT m."sourceId")::int AS total FROM "HongguoMember" m LEFT JOIN "Season" s ON s."sourceId"=m."sourceId" WHERE ${condition}`;
+  const pages = Math.max(1, Math.ceil(count.total / 20)),
+    page = Math.min(pages, Math.max(1, Math.floor(Number(input.page) || 1)));
+  const ids = await db.$queryRaw<
+    { sourceId: string }[]
+  >`SELECT m."sourceId" FROM "HongguoMember" m LEFT JOIN "Season" s ON s."sourceId"=m."sourceId" WHERE ${condition} GROUP BY m."sourceId" ORDER BY MAX(m."syncedAt") DESC,m."sourceId" LIMIT 20 OFFSET ${(page - 1) * 20}`;
+  const sourceIds = ids.map((i) => i.sourceId);
+  const [members, seasons, blocks] = await Promise.all([
+    db.hongguoMember.findMany({
+      where: { bindingId: b.id, sourceId: { in: sourceIds } },
+      orderBy: [{ online: "desc" }, { category: "asc" }],
+    }),
+    db.season.findMany({
+      where: { sourceId: { in: sourceIds } },
+      select: {
+        id: true,
+        sourceId: true,
+        title: true,
+        summary: true,
+        cover: true,
+        episodeCount: true,
+        collections: {
+          where: { userId },
+          select: { status: true, private: true },
+        },
+      },
+    }),
+    db.catalogBlock.findMany({
+      where: { kind: "season", sourceId: { in: sourceIds } },
+      select: { sourceId: true },
+    }),
+  ]);
+  return {
+    total: count.total,
+    page,
+    pages,
+    rows: sourceIds.map((sourceId) => {
+      const group = members.filter((m) => m.sourceId === sourceId),
+        member = group[0],
+        season = seasons.find((s) => s.sourceId === sourceId);
+      return {
+        id: member.id,
+        sourceId,
+        title: season?.title || member.title,
+        summary: season?.summary || member.summary,
+        cover: season?.cover || member.cover,
+        episodeCount: season?.episodeCount || member.episodeCount,
+        online: group.some((m) => m.online),
+        categories: group.map((m) => m.category as Category),
+        seasonId: season?.id || null,
+        status: season?.collections[0]?.status,
+        private: season?.collections[0]?.private || false,
+        blocked: blocks.some((b) => b.sourceId === sourceId),
+      };
+    }),
+  };
+}
+export type AccountAdapter = {
+  createQr: typeof createOfficialQr;
+  pollQr: typeof pollOfficialQr;
+  verify: typeof verifyOfficialAccount;
+  page: typeof readAccountPage;
+  detail: typeof detailSource;
+  pace: typeof pacedAccount;
+};
+const official: AccountAdapter = {
+  createQr: createOfficialQr,
+  pollQr: pollOfficialQr,
+  verify: verifyOfficialAccount,
+  page: readAccountPage,
+  detail: detailSource,
+  pace: pacedAccount,
+};
+async function processQr(adapter: AccountAdapter) {
+  await db.hongguoQr.updateMany({
+    where: {
+      status: { in: ["CREATING", "WAITING", "SCANNED", "VERIFYING"] },
+      expiresAt: { lte: new Date() },
+    },
+    data: {
+      status: "EXPIRED",
+      context: "",
+      image: "",
+      lease: null,
+      lockedUntil: null,
+    },
+  });
+  // Purge abandoned operations and encrypted contexts, including from expired worker leases.
+  await db.hongguoQr.deleteMany({
+    where: { expiresAt: { lt: new Date(Date.now() - 86400000) } },
+  });
+  const lease = randomUUID();
+  const qr = await db.$transaction(async (tx) => {
+    const rows = await tx.$queryRaw<
+      { id: string }[]
+    >`SELECT id FROM "HongguoQr" WHERE status IN ('CREATING','WAITING','SCANNED','VERIFYING') AND "expiresAt">(CURRENT_TIMESTAMP AT TIME ZONE 'UTC') AND "availableAt"<=(CURRENT_TIMESTAMP AT TIME ZONE 'UTC') AND ("lockedUntil" IS NULL OR "lockedUntil"<(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) ORDER BY "availableAt" LIMIT 1 FOR UPDATE SKIP LOCKED`;
+    return rows[0]
+      ? tx.hongguoQr.update({
+          where: { id: rows[0].id },
+          data: { lease, lockedUntil: new Date(Date.now() + 300000) },
+        })
+      : null;
+  });
+  if (!qr) return;
+  const guard = {
+    id: qr.id,
+    lease,
+    status: { in: ["CREATING", "WAITING", "SCANNED", "VERIFYING"] },
+    expiresAt: { gt: new Date() },
+  };
+  try {
+    if (qr.status === "CREATING") {
+      const r = await adapter.createQr();
+      await db.hongguoQr.updateMany({
+        where: guard,
+        data: {
+          status: "WAITING",
+          context: encryptAccount(r.context, qr.userId),
+          image: r.image,
+          expiresAt: r.expiresAt,
+          availableAt: new Date(Date.now() + 3000),
+          lease: null,
+          lockedUntil: null,
+          attempts: 0,
+          error: null,
+        },
+      });
+      return;
+    }
+    const r = await adapter.pollQr(
+      decryptAccount<QrContext>(qr.context, qr.userId),
+    );
+    if (r.state !== "confirmed") {
+      await db.hongguoQr.updateMany({
+        where: guard,
+        data: {
+          status: r.state === "scanned" ? "SCANNED" : "WAITING",
+          context: encryptAccount(r.context, qr.userId),
+          availableAt: new Date(Date.now() + 3000),
+          lease: null,
+          lockedUntil: null,
+          attempts: 0,
+          error: null,
+        },
+      });
+      return;
+    }
+    const verified = await adapter.verify(r.context);
+    await db.$transaction(async (tx) => {
+      await lockUser(tx, qr.userId);
+      const current = await tx.hongguoQr.findFirst({
+        where: { ...guard, expiresAt: { gt: new Date() } },
+      });
+      if (!current) return;
+      await tx.hongguoBinding.deleteMany({ where: { userId: qr.userId } });
+      const binding = await tx.hongguoBinding.create({
+        data: {
+          userId: qr.userId,
+          uid: verified.uid,
+          name: verified.name,
+          credentials: encryptAccount(verified.credentials, qr.userId),
+        },
+      });
+      await enqueueSync(tx, binding.id);
+      await tx.hongguoQr.update({
+        where: { id: qr.id },
+        data: {
+          status: "BOUND",
+          context: "",
+          image: "",
+          lease: null,
+          lockedUntil: null,
+          error: null,
+        },
+      });
+    });
+  } catch (e) {
+    const retry =
+      e instanceof AccountError && e.kind === "NETWORK" && qr.attempts < 2;
+    await db.hongguoQr.updateMany({
+      where: guard,
+      data: {
+        status: retry
+          ? qr.status
+          : e instanceof AccountError && e.kind === "EXPIRED"
+            ? "EXPIRED"
+            : "FAILED",
+        error: safeAccountError(e),
+        attempts: { increment: 1 },
+        availableAt: new Date(Date.now() + (qr.attempts ? 300000 : 60000)),
+        ...(!retry ? { context: "", image: "" } : {}),
+        lease: null,
+        lockedUntil: null,
+      },
+    });
+  }
+}
+async function claimJob() {
+  const lease = randomUUID();
+  return db.$transaction(async (tx) => {
+    const rows = await tx.$queryRaw<
+      { id: string }[]
+    >`SELECT j.id FROM "HongguoJob" j JOIN "HongguoBinding" b ON b.id=j."bindingId" WHERE (j.status='PENDING' OR (j.status='RUNNING' AND j."lockedUntil"<(CURRENT_TIMESTAMP AT TIME ZONE 'UTC'))) AND j."availableAt"<=(CURRENT_TIMESTAMP AT TIME ZONE 'UTC') AND (j.kind='IMPORT' OR b.status='ACTIVE') AND NOT EXISTS (SELECT 1 FROM "HongguoJob" running WHERE running."bindingId"=j."bindingId" AND running.id<>j.id AND running.status='RUNNING' AND running."lockedUntil">(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) ORDER BY j."availableAt",j."createdAt" LIMIT 1 FOR UPDATE OF j SKIP LOCKED`;
+    return rows[0]
+      ? tx.hongguoJob.update({
+          where: { id: rows[0].id },
+          data: {
+            lease,
+            status: "RUNNING",
+            lockedUntil: new Date(Date.now() + 300000),
+          },
+        })
+      : null;
+  });
+}
+async function syncPage(job: HongguoJob, adapter: AccountAdapter) {
+  const binding = await db.hongguoBinding.findUnique({
+    where: { id: job.bindingId },
+  });
+  if (!binding) return;
+  const category = job.category as Category;
+  if (job.pages >= 100)
+    throw new AccountError(
+      "FORMAT",
+      "已达到本次分页预算，同步未完成，旧快照保留",
+    );
+  const credentials = decryptAccount<Credentials>(
+    binding.credentials,
+    binding.userId,
+  );
+  const page = await adapter.page(
+    credentials,
+    binding.uid,
+    category,
+    job.cursor,
+    job.phase === 0,
+  );
+  const map = new Map(
+    (job.staged as unknown as LibraryItem[]).map((i) => [i.sourceId, i]),
+  );
+  page.items.forEach((i) => {
+    if (!map.get(i.sourceId)?.online || i.online) map.set(i.sourceId, i);
+  });
+  if (map.size > 5000)
+    throw new AccountError(
+      "FORMAT",
+      "已达到本次作品预算，同步未完成，旧快照保留",
+    );
+  const fingerprint = `${job.phase}:${page.items
+    .map((i) => i.sourceId)
+    .sort()
+    .join(",")}`;
+  if (page.next && (job.seen.includes(fingerprint) || page.next === job.cursor))
+    throw new AccountError("FORMAT", "接口重复返回分页，同步未完成");
+  const partial =
+      job.partial || page.unresolved > 0 || (!page.next && !page.complete),
+    unresolved = job.unresolved + page.unresolved;
+  const anotherPhase =
+    category === "reservation" && job.phase === 0 && !page.next;
+  await db.$transaction(
+    async (tx) => {
+      await lockUser(tx, binding.userId);
+      const current = await tx.hongguoJob.findFirst({
+        where: { id: job.id, lease: job.lease, status: "RUNNING" },
+      });
+      if (
+        !current ||
+        !(await tx.hongguoBinding.findUnique({ where: { id: binding.id } }))
+      )
+        return;
+      const staged = [...map.values()];
+      if (page.next || anotherPhase) {
+        await tx.hongguoJob.update({
+          where: { id: job.id },
+          data: {
+            staged: staged as unknown as Prisma.InputJsonValue,
+            cursor: page.next || "0",
+            phase: anotherPhase ? 1 : job.phase,
+            seen: [...job.seen, fingerprint],
+            pages: { increment: 1 },
+            unresolved,
+            partial,
+            status: "PENDING",
+            lease: null,
+            lockedUntil: null,
+            availableAt: new Date(Date.now() + 1000),
+            attempts: 0,
+          },
+        });
+        return;
+      }
+      if (!partial)
+        await tx.hongguoMember.deleteMany({
+          where: {
+            bindingId: binding.id,
+            category,
+            sourceId: { notIn: staged.map((i) => i.sourceId) },
+          },
+        });
+      for (const item of staged)
+        await tx.hongguoMember.upsert({
+          where: {
+            bindingId_category_sourceId: {
+              bindingId: binding.id,
+              category,
+              sourceId: item.sourceId,
+            },
+          },
+          create: { bindingId: binding.id, category, ...item },
+          update: { ...item, syncedAt: new Date() },
+        });
+      await tx.hongguoJob.update({
+        where: { id: job.id },
+        data: {
+          status: partial ? "PARTIAL" : "DONE",
+          partial,
+          staged: [],
+          seen: [],
+          pages: { increment: 1 },
+          unresolved,
+          error: partial
+            ? "已保存读到的记录；接口分页终点未确认，未删除旧片单"
+            : null,
+          lease: null,
+          lockedUntil: null,
+        },
+      });
+    },
+    { timeout: 30000 },
+  );
+}
+async function importItem(job: HongguoJob, adapter: AccountAdapter) {
+  const binding = await db.hongguoBinding.findUnique({
+    where: { id: job.bindingId },
+  });
+  if (!binding) return;
+  const item = await db.hongguoImportItem.findFirst({
+    where: { jobId: job.id, status: "PENDING" },
+    orderBy: { id: "asc" },
+  });
+  if (!item) {
+    const failures = await db.hongguoImportItem.count({
+      where: { jobId: job.id, status: "FAILED" },
+    });
+    await db.hongguoJob.updateMany({
+      where: { id: job.id, lease: job.lease },
+      data: {
+        status: failures ? "PARTIAL" : "DONE",
+        lease: null,
+        lockedUntil: null,
+      },
+    });
+    return;
+  }
+  try {
+    if (
+      await db.catalogBlock.findUnique({
+        where: { kind_sourceId: { kind: "season", sourceId: item.sourceId } },
+      })
+    )
+      throw new AccountError("FORMAT", "管理员已屏蔽此作品");
+    const existing = await db.season.findUnique({
+      where: { sourceId: item.sourceId },
+    });
+    const detail = existing
+      ? null
+      : await adapter.pace(`catalog:${binding.uid}`, () =>
+          adapter.detail(item.sourceId, { skipIdentity: true }),
+        );
+    await db.$transaction(
+      async (tx) => {
+        await lockUser(tx, binding.userId);
+        if (
+          !(await tx.hongguoJob.findFirst({
+            where: { id: job.id, lease: job.lease, status: "RUNNING" },
+          }))
+        )
+          return;
+        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`source:${item.sourceId}`}))::text`;
+        if (
+          await tx.catalogBlock.findUnique({
+            where: {
+              kind_sourceId: { kind: "season", sourceId: item.sourceId },
+            },
+          })
+        )
+          throw new AccountError("FORMAT", "管理员已屏蔽此作品");
+        const known = await tx.season.findUnique({
+          where: { sourceId: item.sourceId },
+        });
+        if (!known && !detail)
+          throw new AccountError("FORMAT", "条目已被删除，请刷新后重试");
+        const season = known || (await saveDetail(tx, detail!));
+        await tx.hongguoImportItem.update({
+          where: { id: item.id },
+          data: {
+            status: existing ? "EXISTS" : "DONE",
+            seasonId: season.id,
+            error: null,
+          },
+        });
+        await tx.hongguoJob.update({
+          where: { id: job.id },
+          data: {
+            status: "PENDING",
+            lease: null,
+            lockedUntil: null,
+            attempts: 0,
+            availableAt: new Date(Date.now() + 1000),
+          },
+        });
+      },
+      { timeout: 30000 },
+    );
+  } catch (e) {
+    if (
+      e instanceof AccountError &&
+      ["NETWORK", "RATE", "RISK", "AUTH"].includes(e.kind)
+    )
+      throw e;
+    // Metadata failures have sanitized fixed text, never upstream URLs/credentials.
+    await db.$transaction(async (tx) => {
+      if (
+        !(await tx.hongguoJob.findFirst({
+          where: { id: job.id, lease: job.lease, status: "RUNNING" },
+        }))
+      )
+        return;
+      await tx.hongguoImportItem.update({
+        where: { id: item.id },
+        data: {
+          status: "FAILED",
+          error:
+            e instanceof AccountError
+              ? e.message
+              : "资料或完整分集读取失败，请稍后重试",
+        },
+      });
+      await tx.hongguoJob.update({
+        where: { id: job.id },
+        data: {
+          status: "PENDING",
+          lease: null,
+          lockedUntil: null,
+          availableAt: new Date(Date.now() + 1000),
+        },
+      });
+    });
+  }
+}
+export async function processHongguoJobs(adapter: AccountAdapter = official) {
+  if (!featureEnabled()) return;
+  await processQr(adapter);
+  const job = await claimJob();
+  if (!job) return;
+  try {
+    if (job.kind === "SYNC") await syncPage(job, adapter);
+    else await importItem(job, adapter);
+  } catch (e) {
+    const retry =
+      e instanceof AccountError && e.kind === "NETWORK" && job.attempts < 2;
+    const pause =
+      e instanceof AccountError && ["AUTH", "RISK", "RATE"].includes(e.kind);
+    await db.$transaction(async (tx) => {
+      const current = await tx.hongguoJob.findFirst({
+        where: { id: job.id, lease: job.lease },
+      });
+      if (!current) return;
+      await tx.hongguoJob.update({
+        where: { id: job.id },
+        data: {
+          status: retry ? "PENDING" : pause ? "PAUSED" : "FAILED",
+          error: safeAccountError(e),
+          attempts: { increment: 1 },
+          availableAt: new Date(Date.now() + (job.attempts ? 300000 : 60000)),
+          lease: null,
+          lockedUntil: null,
+        },
+      });
+      if (pause && job.kind === "SYNC") {
+        if (e.kind === "AUTH" || e.kind === "RISK")
+          await tx.hongguoBinding.update({
+            where: { id: job.bindingId },
+            data: { status: e.kind === "AUTH" ? "EXPIRED" : "RESTRICTED" },
+          });
+        await tx.hongguoJob.updateMany({
+          where: {
+            bindingId: job.bindingId,
+            kind: "SYNC",
+            status: { in: active },
+          },
+          data: {
+            status: "PAUSED",
+            error: safeAccountError(e),
+            lease: null,
+            lockedUntil: null,
+          },
+        });
+      }
+    });
+  }
+}
