@@ -232,3 +232,35 @@ export function safeAccountError(error: unknown) {
     ? error.message
     : "红果连接暂时中断，请稍后重试";
 }
+
+export function registrationDevice(raw: unknown, cdid: string) {
+  const data = object(raw);
+  const code = Number(data.code ?? data.Code ?? 0);
+  if (code !== 0)
+    throw new AccountError(
+      "FORMAT",
+      "红果设备注册接口拒绝请求，账号绑定尚未完成",
+    );
+  const readId = (name: string) => {
+    const preferred = data[`${name}_str`];
+    const candidate =
+      preferred === undefined || preferred === null || preferred === ""
+        ? data[name]
+        : preferred;
+    const value =
+      typeof candidate === "number" && Number.isSafeInteger(candidate)
+        ? String(candidate)
+        : candidate;
+    return typeof value === "string" && /^[1-9]\d{9,23}$/.test(value)
+      ? value
+      : "";
+  };
+  const device_id = readId("device_id"),
+    iid = readId("install_id");
+  if (!device_id || !iid)
+    throw new AccountError(
+      "FORMAT",
+      "红果设备注册未返回有效身份，账号绑定尚未完成；请勿连续扫码",
+    );
+  return { device_id, iid, cdid };
+}

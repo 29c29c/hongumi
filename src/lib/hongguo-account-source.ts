@@ -6,6 +6,7 @@ import {
   parseAccountJson,
   parseAccountPage,
   qrImage,
+  registrationDevice,
   trustedQrUrl,
   type Category,
 } from "./hongguo-account-rules";
@@ -341,71 +342,61 @@ export async function pollOfficialQr(context: QrContext) {
   return { state, context };
 }
 async function registerDevice(): Promise<NonNullable<Credentials["device"]>> {
-  const cdid = randomUUID(),
-    body = {
-      magic_tag: "ss_app_log",
-      header: {
-        aid: 8662,
-        app_name: "novelread",
-        package: "com.phoenix.read",
-        app_version: "7.3.9.32",
-        version_code: 73932,
-        update_version_code: 73932,
-        manifest_version_code: 73932,
-        sdk_version: "6.18.0",
-        device_platform: "android",
-        os: "Android",
-        os_version: "12",
-        os_api: 32,
-        device_model: "PGT-AN10",
-        device_brand: "HONOR",
-        device_manufacturer: "HONOR",
-        density_dpi: 480,
-        display_density: "xxhdpi",
-        resolution: "1080x1920",
-        language: "zh",
-        timezone: 8,
-        access: "wifi",
-        channel: "vivo_8662_64",
-        cdid,
-      },
-      _gen_time: Date.now(),
-    };
-  const text = await pacedAccount("qr", async () =>
-    responseText(
-      await safeFetch(
-        "https://log.snssdk.com/service/2/device_register/?aid=8662&app_name=novelread",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "User-Agent": UA },
-          body: JSON.stringify(body),
-          redirect: "error",
-          signal: AbortSignal.timeout(12000),
-        },
-      ),
-    ),
-  );
-  const j = object(parseAccountJson(text)),
-    device_id = j.device_id_str,
-    iid = j.install_id_str;
+  const request = await prepareAccountRequest({ action: "registerDevice" });
+  const url = new URL(request.url);
   if (
-    typeof device_id !== "string" ||
-    typeof iid !== "string" ||
-    !/^\d{10,24}$/.test(device_id) ||
-    !/^\d{10,24}$/.test(iid)
-  )
-    throw new AccountError("FORMAT", "无法准备账号设备上下文，请稍后重新扫码");
-  return { device_id, iid, cdid };
+    url.protocol !== "https:" ||
+    url.host !== "log5-applog-lf.fqnovel.com" ||
+    url.pathname !== "/service/2/device_register/" ||
+    url.username ||
+    url.password ||
+    request.method !== "POST" ||
+    typeof request.cdid !== "string" ||
+    !/^[a-f\d-]{36}$/i.test(request.cdid) ||
+    typeof request.body !== "string" ||
+    request.body.length > 1000000 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(request.body)
+  ) {
+    throw new AccountError(
+      "FORMAT",
+      "设备注册请求格式异常，请更新红果数据服务",
+    );
+  }
+  const body = Buffer.from(request.body, "base64");
+  if (
+    body.subarray(0, 6).toString("hex") !== "746305100000" ||
+    object(request.headers)["Content-Type"] !==
+      "application/octet-stream;tt-data=a"
+  ) {
+    throw new AccountError(
+      "FORMAT",
+      "设备注册请求缺少加密封装，请更新红果数据服务",
+    );
+  }
+  return pacedAccount("qr", async () => {
+    const text = await responseText(
+      await safeFetch(url, {
+        method: "POST",
+        headers: request.headers,
+        body,
+        redirect: "error",
+        signal: AbortSignal.timeout(12000),
+        cache: "no-store",
+      }),
+    );
+    const raw = object(parseAccountJson(text));
+    if (
+      raw.code !== undefined ||
+      raw.Code !== undefined ||
+      raw.data?.error_code !== undefined
+    ) {
+      checkAccountResponse({ ...raw, code: raw.code ?? raw.Code ?? 0 });
+    }
+    return registrationDevice(raw, request.cdid);
+  });
 }
 let apiKey = "";
-export async function readOfficialAccount(
-  credentials: Credentials,
-  uid: string,
-  action: "profile" | Category,
-  cursor = "0",
-  online = true,
-) {
-  credentials.device ||= await registerDevice();
+async function prepareAccountRequest(payload: Record<string, unknown>) {
   const base = process.env.HONGGUO_URL || "http://127.0.0.1:8000";
   if (!apiKey && !process.env.HONGGUO_API_KEY) {
     const r = await safeFetch(new URL("/api-key", base), {
@@ -424,10 +415,7 @@ export async function readOfficialAccount(
       "x-api-key": process.env.HONGGUO_API_KEY || apiKey,
     },
     body: JSON.stringify({
-      action,
-      device: credentials.device,
-      cursor,
-      online,
+      ...payload,
     }),
     signal: AbortSignal.timeout(5000),
     cache: "no-store",
@@ -436,7 +424,23 @@ export async function readOfficialAccount(
     if ([401, 403].includes(reply.status)) apiKey = "";
     throw new AccountError("FORMAT", "请更新并重启红果数据服务以启用账号签名");
   }
-  const signed = await reply.json(),
+  return await reply.json();
+}
+
+export async function readOfficialAccount(
+  credentials: Credentials,
+  uid: string,
+  action: "profile" | Category,
+  cursor = "0",
+  online = true,
+) {
+  credentials.device ||= await registerDevice();
+  const signed = await prepareAccountRequest({
+      action,
+      device: credentials.device,
+      cursor,
+      online,
+    }),
     url = new URL(signed.url);
   const expected: Record<string, string> = {
     profile: "/reading/user/info/v1/",

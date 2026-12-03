@@ -17,6 +17,10 @@ test("数据源扩展幂等、保留 64 位合集 ID，分享链接原始 ID 优
     mkdirSync(join(dir, "server/src/util"), { recursive: true });
     mkdirSync(join(dir, "server/src/service"), { recursive: true });
     writeFileSync(
+      join(dir, "server/src/service/playback-device.js"),
+      "module.exports = { getPlaybackDevice, resetPlaybackDevice };",
+    );
+    writeFileSync(
       join(dir, "server/src/util/json.js"),
       "exports.parse=function(text){return JSON.parse(text);};",
     );
@@ -35,7 +39,9 @@ async function search() {
 }
 module.exports = {};`,
     );
-    writeFileSync(join(dir, "server/src/service/share-link.js"), `
+    writeFileSync(
+      join(dir, "server/src/service/share-link.js"),
+      `
 const Safeguards = { cacheKey: (...parts) => parts.join(':') };
 const normalizeTitle = s => s;
 const parseLanding = url => {
@@ -60,11 +66,15 @@ async function resolve(parsed, info, row, detailTitle, meta, episodes) {
   return { seriesId, verified, title: info.title, score, ck };
 }
 module.exports = { resolve, parseLanding };
-`);
-    writeFileSync(join(dir, "server/src/util/season.js"), `exports.parseSeason = title => {
+`,
+    );
+    writeFileSync(
+      join(dir, "server/src/util/season.js"),
+      `exports.parseSeason = title => {
       const match = /^(.*)第([一二三])季$/.exec(title);
       return match ? { base: match[1], season: '一二三'.indexOf(match[2]) + 1 } : { base: title, season: 1 };
-    };`);
+    };`,
+    );
     writeFileSync(
       join(dir, "server/src/server.js"),
       "    if (method === 'GET' && pathname === '/seasons') {}",
@@ -96,20 +106,32 @@ module.exports = { resolve, parseLanding };
     assert.equal(data.related_album_id, "7677557056676580376");
     assert.equal(data.nested.related_album_id, "7657044058396691480");
     assert.equal(data.season_index, 2);
-    const share = createRequire(import.meta.url)(join(dir, "server/src/service/share-link.js"));
+    const share = createRequire(import.meta.url)(
+      join(dir, "server/src/service/share-link.js"),
+    );
     // An original first-season ID wins even if redirect/SSR titles point at season 3.
-    const result = await share.resolve({ url: "7670452458404989976" },
+    const result = await share.resolve(
+      { url: "7670452458404989976" },
       { seriesId: "7704137681386605630", title: "携娃恋爱之冤家路不窄第三季" },
-      { title: "携娃恋爱之冤家路不窄第三季" }, "携娃恋爱之冤家路不窄",
-      { series_id: "7670452458404989976" }, [{ vid: "episode" }]);
-        assert.equal(result.seriesId, "7670452458404989976");
-        assert.equal(result.verified, true);
-        assert.equal(result.title, "携娃恋爱之冤家路不窄");
-        assert.equal(result.score, 0);
-        assert.ok(result.ck.startsWith("hongumi-sharelink-v3:"));
-        assert.deepEqual(share.parseLanding("https://novelquickapp.com/hongguo/ug/pages/video-detail-share?video_series_id=7670452458404989976"), {
-          seriesId: "7670452458404989976", seriesIdFrom: "video_series_id",
-        });
+      { title: "携娃恋爱之冤家路不窄第三季" },
+      "携娃恋爱之冤家路不窄",
+      { series_id: "7670452458404989976" },
+      [{ vid: "episode" }],
+    );
+    assert.equal(result.seriesId, "7670452458404989976");
+    assert.equal(result.verified, true);
+    assert.equal(result.title, "携娃恋爱之冤家路不窄");
+    assert.equal(result.score, 0);
+    assert.ok(result.ck.startsWith("hongumi-sharelink-v3:"));
+    assert.deepEqual(
+      share.parseLanding(
+        "https://novelquickapp.com/hongguo/ug/pages/video-detail-share?video_series_id=7670452458404989976",
+      ),
+      {
+        seriesId: "7670452458404989976",
+        seriesIdFrom: "video_series_id",
+      },
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

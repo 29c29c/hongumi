@@ -53,3 +53,5 @@
 扫码协议字段参考 [dddmiku/hongguo-tv 的扫码报告](https://github.com/dddmiku/hongguo-tv/blob/main/docs/2026-11-09_%E5%8D%8F%E8%AE%AE-TV%E6%89%AB%E7%A0%81%E7%99%BB%E5%BD%95-report.md)，列表字段参考 [tsukiyo-zero/hongguoTV 的账号说明](https://github.com/tsukiyo-zero/hongguoTV/blob/main/docs/ACCOUNT_SYNC.md)与 `CloudAccount.kt`；这些是协议观察参考，未复制其客户端实现。爱心路径及参数参考固定版本内 `thl-sign.js` 的 `buildAccountRequest('likedVideos')`。
 
 实现会拒绝无法确认结构的响应；无明确 `has_more` 或完整总数证据时只合并读取到的作品并标记 PARTIAL，不移除旧成员关系。爱心必须包含明确的整剧 `series_id`，裸 object_id / vid 不作作品 ID，无法映射时计入未识别数量。待上线 `item_id` 使用 `reservation:` 命名空间，仅用于私密片单，不提交正式收录。账号列表接口和签名组合仍需在实际部署环境、真实账号下确认；自动化 fixture 通过不能视为三类真实片单验收。
+
+账号设备初始化复用固定上游 `playback-device.js` 的 ttEncrypt 注册请求构造（`log5-applog-lf.fqnovel.com`），经内部 `/account-sign` 的 `registerDevice` 动作仅生成匿名注册请求描述，web/worker 在原有全站限流下发送。此动作不使用或重置播放设备缓存，也不接收个人 Cookie；注册成功的身份随该次账号授权加密保存。兼容 `device_id_str/install_id_str` 与无损解析的 `device_id/install_id`，拒绝零值和已失真数值。不再使用简化的 `log.snssdk.com` 明文 JSON 初始化。更新本修复须同时重建 `hongguo web worker`，无新增数据库迁移。

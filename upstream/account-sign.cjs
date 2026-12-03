@@ -17,6 +17,9 @@ const routes = {
   like: ["/reading/ugc/action/mget/v", "https://reading.snssdk.com"],
 };
 module.exports = function accountSign(payload) {
+  if (payload.action === "registerDevice") {
+    return require("./playback-device").hongumiAccountRegistration();
+  }
   if (!Object.hasOwn(routes, payload.action))
     throw new Error("Invalid account action");
   const route = routes[payload.action],

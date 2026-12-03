@@ -97,3 +97,22 @@ patch("server/src/server.js", "hongumi-account-sign", s => s.replace(
     }
     if (method === 'GET' && pathname === '/seasons') {`
 ));
+
+// Build an encrypted, per-authorization registration request without using the
+// playback identity cache or sending personal credentials into this service.
+patch("server/src/service/playback-device.js", "hongumi-account-registration", s => s.replace(
+  "module.exports = { getPlaybackDevice, resetPlaybackDevice };",
+  `// hongumi-account-registration
+function hongumiAccountRegistration() {
+  const now = Date.now(), cdid = crypto.randomUUID(), body = buildBody(now, cdid);
+  return {url: REGISTER_URL, method: 'POST', cdid, body: body.toString('base64'), headers: {
+    'User-Agent': REGISTER_UA, Accept: 'application/json',
+    'Content-Type': 'application/octet-stream;tt-data=a', 'log-encode-type': 'gzip',
+    'x-ss-dp': '8662', 'x-ss-req-ticket': String(now),
+    'x-vc-bdturing-sdk-version': '4.0.3.cn', lc: '101', 'sdk-version': '2',
+    'passport-sdk-version': '5051452', 'x-neptune': '-8|50:51:59:30:40:47:49:39',
+    'x-ss-stub': crypto.createHash('md5').update(body).digest('hex').toUpperCase()
+  }};
+}
+module.exports = { getPlaybackDevice, resetPlaybackDevice, hongumiAccountRegistration };`
+));

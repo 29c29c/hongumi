@@ -151,3 +151,56 @@ test("HTTP 429 保留冷却时长，业务错误不能被内层 error_code=0 掩
     (e: unknown) => e instanceof AccountError && e.kind === "AUTH",
   );
 });
+
+test("设备注册兼容字符串字段与无 *_str 的精确 ID，拒绝零值和已失真数值", async () => {
+  const { registrationDevice } = await import(
+    "../src/lib/hongguo-account-rules"
+  );
+  const uuid = "12345678-1234-1234-1234-123456789012";
+  const direct = registrationDevice(
+    {
+      device_id_str: "7704293880799185982",
+      install_id_str: "7704293880799185983",
+    },
+    uuid,
+  );
+  assert.equal(direct.device_id, "7704293880799185982");
+  const raw = registrationDevice(
+    parseAccountJson(
+      '{"device_id":7704293880799185982,"install_id":7704293880799185983}',
+    ),
+    uuid,
+  );
+  assert.deepEqual(raw, direct);
+  assert.equal(
+    registrationDevice(
+      { device_id: 1234567890123, install_id: 1234567890124 },
+      uuid,
+    ).iid,
+    "1234567890124",
+  );
+  assert.throws(
+    () =>
+      registrationDevice(
+        { device_id: 7704293880799185982, install_id: 1234567890124 },
+        uuid,
+      ),
+    /有效身份/,
+  );
+  assert.throws(
+    () => registrationDevice({ device_id_str: "0", install_id_str: "0" }, uuid),
+    /有效身份/,
+  );
+  assert.throws(
+    () =>
+      registrationDevice(
+        {
+          Code: 1,
+          device_id_str: direct.device_id,
+          install_id_str: direct.iid,
+        },
+        uuid,
+      ),
+    /拒绝/,
+  );
+});
