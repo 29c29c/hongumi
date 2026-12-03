@@ -1,3 +1,4 @@
+import SyncRefresh from "./sync-refresh";
 import { publicEvaluationUser } from "@/lib/evaluation-privacy";
 import OriginalRelations from "./original-relations";
 import Link from "next/link";
@@ -47,6 +48,7 @@ export default async function Subject({
     ownReview,
     ratingGroups,
     statusGroups,
+    syncJobs,
   ] = await Promise.all([
     user
       ? db.collection.findUnique({
@@ -80,7 +82,12 @@ export default async function Subject({
       where: { seasonId: id, private: false },
       _count: { _all: true },
     }),
+    db.catalogJob.findMany({
+      where: { sourceId: season.sourceId, kind: { in: ["season-sync", "season-discovery"] }, status: { not: "DONE" } },
+      select: { status: true, error: true },
+    }),
   ]);
+  const syncing = syncJobs.some(j => j.status === "PENDING" || j.status.startsWith("RUNNING:"));
   const ratingCount = ratingGroups.reduce((n, g) => n + g._count._all, 0);
   const avg = ratingCount
     ? (
@@ -145,6 +152,14 @@ export default async function Subject({
           ) : null}
         </aside>
         <main className="subject-main">
+          {syncing ? (
+            <div className="catalog-state" role="status">
+              当前短剧已收录，资料补全及关联季度正在后台同步。可以先记录追剧；页面会自动刷新。
+              <SyncRefresh />
+            </div>
+          ) : syncJobs.some(j => j.status === "FAILED") ? (
+            <p className="error" role="alert">后台同步未完成，已有条目和个人记录已保留。可点击“重新同步元数据”重试。</p>
+          ) : null}
           {tab === "overview" || tab === "relations" ? <OriginalRelations seasonIds={[id]} editable/> : null}
           {tab === "overview" ? (
             <>

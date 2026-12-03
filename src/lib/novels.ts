@@ -134,6 +134,24 @@ async function runJob(job: {
   sourceId: string;
   novelId: string | null;
 }) {
+  if (job.kind === "season-sync" || job.kind === "season-discovery") {
+    const { importSeason, discoverSeries } = await import("./catalog");
+    const existing = await db.season.findUnique({ where: { sourceId: job.sourceId } });
+    // A stale task must never restore a deleted entry.
+    if (!existing) return;
+    if (job.kind === "season-discovery") {
+      await discoverSeries(existing.seriesId);
+      await db.season.updateMany({ where: { id: existing.id }, data: { syncError: null } });
+      return;
+    }
+    const season = await importSeason(job.sourceId, undefined, { discover: false });
+    const next = await enqueueCatalog(db, "season-discovery", season.sourceId, undefined, "manual");
+    await db.catalogJob.updateMany({
+      where: { id: next.id, status: { in: ["DONE", "FAILED"] } },
+      data: { status: "PENDING", attempts: 0, error: null, availableAt: new Date() },
+    });
+    return;
+  }
   if (job.kind === "novel") {
     const detail = await novelDetail(job.sourceId);
     const novel = await saveNovel(detail);
@@ -237,6 +255,11 @@ export async function processCatalogJobs(limit = 3) {
           availableAt: new Date(Date.now() + 300000),
         },
       });
+      if (["season-sync", "season-discovery"].includes(claimed.kind))
+        await db.season.updateMany({
+          where: { sourceId: claimed.sourceId },
+          data: { syncError: error },
+        });
       if (claimed.kind === "novel")
         await db.novel.updateMany({
           where: { sourceId: claimed.sourceId },

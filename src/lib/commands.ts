@@ -286,10 +286,11 @@ export async function execute(
       if (block.kind !== "season") throw new Error("不支持恢复此类条目");
       const season = await importSeason(block.sourceId, undefined, {
         restoreBlockId: block.id,
+        fast: true,
       });
       return {
         redirect: `/subject/${season.id}`,
-        message: "已恢复收录并检查关联季度；已删除的个人记录不会恢复",
+        message: "已恢复收录，关联季度将在后台检查；已删除的个人记录不会恢复",
       };
     }
     if (command === "admin.catalog.unblock") {
@@ -424,6 +425,7 @@ export async function execute(
     const season = await importSeason(
       sourceId,
       typeof data.query === "string" ? data.query.slice(0, 120) : undefined,
+      { fast: true },
     );
     return { redirect: `/subject/${season.id}` };
   }

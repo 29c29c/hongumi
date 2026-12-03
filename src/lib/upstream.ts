@@ -104,7 +104,7 @@ export async function searchSourcePage(q: string, offset = 0, signal?: AbortSign
     nextOffset: integer(data.next_offset),
   };
 }
-export async function detailSource(id: string): Promise<SourceDetail> {
+export async function detailSource(id: string, options: { skipIdentity?: boolean } = {}): Promise<SourceDetail> {
   sourceId.parse(id);
   const data = await request("/episodes", { series_id: id });
   const meta = z.record(z.string(), z.unknown()).parse(data.meta);
@@ -127,7 +127,7 @@ export async function detailSource(id: string): Promise<SourceDetail> {
     throw new Error(
       `分集不完整或编号重复：返回 ${episodes.length} 集 / 标称 ${item.episodeCount} 集`,
     );
-  const identity = await sourceIdentity(id);
+  const identity = options.skipIdentity ? undefined : await sourceIdentity(id);
   return {
     ...item,
     identity,

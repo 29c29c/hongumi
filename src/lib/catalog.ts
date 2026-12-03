@@ -67,6 +67,11 @@ export async function saveDetail(
     });
     seriesId = series.id;
   }
+  if (detail.producer)
+    await tx.series.updateMany({
+      where: { id: seriesId, producer: "" },
+      data: { producer: detail.producer },
+    });
   const season = await tx.season.upsert({
     where: { sourceId: detail.sourceId },
     create: { sourceId: detail.sourceId, title: detail.title, seriesId },
@@ -150,25 +155,44 @@ export async function repairSeriesNames() {
     cursor = page.at(-1)!.id;
   }
 }
+async function queueSeasonSync(tx: Tx, sourceId: string) {
+  const job = await enqueueCatalog(tx, "season-sync", sourceId, undefined, "manual");
+  await tx.catalogJob.updateMany({
+    where: { id: job.id, status: { in: ["DONE", "FAILED"] } },
+    data: { status: "PENDING", attempts: 0, error: null, availableAt: new Date() },
+  });
+}
 export async function importSeason(
   sourceId: string,
   query?: string,
-  options: { discover?: boolean; restoreBlockId?: string } = {},
+  options: { discover?: boolean; restoreBlockId?: string; fast?: boolean } = {},
 ) {
   try {
     if (!options.restoreBlockId) await assertNotBlocked(db, "season", sourceId);
-    const detail = await detailSource(sourceId);
-    const search = await searchSourcePage(query || detail.title);
-    let list = search.items.find((s) => s.sourceId === sourceId);
-    // Expanded search can surface a sequel missing from the original query page.
-    // Its detail often lacks copyright, so enrich again using its exact title.
-    if (!list && query)
-      list = (await searchSourcePage(detail.title)).items.find(
-        (s) => s.sourceId === sourceId,
-      );
-    if (list) {
-      detail.producer ||= list.producer;
-      detail.cover ||= list.cover;
+    if (options.fast && !options.restoreBlockId) {
+      const existing = await db.$transaction(async tx => {
+        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`source:${sourceId}`}))::text`;
+        await assertNotBlocked(tx, "season", sourceId);
+        const known = await tx.season.findUnique({ where: { sourceId } });
+        if (known) await queueSeasonSync(tx, sourceId);
+        return known;
+      });
+      if (existing) return existing;
+    }
+    const detail = await detailSource(sourceId, { skipIdentity: options.fast });
+    if (!options.fast) {
+      const search = await searchSourcePage(query || detail.title);
+      let list = search.items.find((s) => s.sourceId === sourceId);
+      // Expanded search can surface a sequel missing from the original query page.
+      // Its detail often lacks copyright, so enrich again using its exact title.
+      if (!list && query)
+        list = (await searchSourcePage(detail.title)).items.find(
+          (s) => s.sourceId === sourceId,
+        );
+      if (list) {
+        detail.producer ||= list.producer;
+        detail.cover ||= list.cover;
+      }
     }
     const season = await db.$transaction(
       async (tx) => {
@@ -183,7 +207,9 @@ export async function importSeason(
           });
           if (!removed.count) throw new Error("屏蔽记录已变化，请刷新后重试");
         }
-        return saveDetail(tx, detail);
+        const saved = await saveDetail(tx, detail);
+        if (options.fast) await queueSeasonSync(tx, sourceId);
+        return saved;
       },
       {
         timeout: 30000,
@@ -191,7 +217,7 @@ export async function importSeason(
     );
     // Discovery is part of importing, not contingent on a subscription. A source
     // failure must not roll back the imported entry or existing personal records.
-    if (options.discover !== false) {
+    if (!options.fast && options.discover !== false) {
       try {
         await discoverSeries(season.seriesId);
       } catch {

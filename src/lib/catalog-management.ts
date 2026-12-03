@@ -45,7 +45,7 @@ async function removeSeasons(tx: Tx, ids: string[]) {
     where: { sourceId: { in: sourceIds } },
   });
   await tx.catalogJob.deleteMany({
-    where: { kind: { in: ["original", "drama"] }, sourceId: { in: sourceIds } },
+    where: { kind: { in: ["original", "drama", "season-sync", "season-discovery"] }, sourceId: { in: sourceIds } },
   });
   // Schema cascades remove episodes, every user's progress/collections/reviews,
   // notifications, adaptation links and timeline entries together.

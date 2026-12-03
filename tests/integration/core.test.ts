@@ -63,7 +63,9 @@ let identityFixtures: Record<string, object> | undefined;
 let regressionSearch = false;
 let available = [fixture(1), fixture(2)],
   sourceFail = false;
+const sourceCalls: string[] = [];
 const server = createServer((req, res) => {
+  sourceCalls.push(new URL(req.url!, "http://test").pathname);
   const url = new URL(req.url!, "http://test");
   res.setHeader("content-type", "application/json");
   if (sourceFail && url.pathname !== "/api-key") {
@@ -1626,6 +1628,13 @@ test("仅管理员可恢复已删除短剧；失败保留屏蔽，重新导入�
     await db.subscription.count({ where: { seriesId: season.seriesId } }),
     0,
   );
+  assert.equal(await db.season.findUnique({ where: { sourceId: available[1].series_id } }), null);
+  const syncJob = await db.catalogJob.findFirstOrThrow({ where: { kind: "season-sync", sourceId: season.sourceId } });
+  await db.catalogJob.update({ where: { id: syncJob.id }, data: { createdAt: new Date(0) } });
+  await processCatalogJobs(1);
+  const discoveryJob = await db.catalogJob.findFirstOrThrow({ where: { kind: "season-discovery", sourceId: season.sourceId } });
+  await db.catalogJob.update({ where: { id: discoveryJob.id }, data: { createdAt: new Date(0) } });
+  await processCatalogJobs(1);
   const sequel = await db.season.findUniqueOrThrow({
     where: { sourceId: available[1].series_id },
   });
@@ -3114,4 +3123,56 @@ test("先收录裸数字第三季时审核归属使用正篇系列名；旧名�
   await db.season.update({ where: { id: third.id }, data: { number: 7, explicitNumber: true } });
   await repairSeriesNames();
   assert.equal((await db.season.findUniqueOrThrow({ where: { id: third.id } })).number, 7);
+});
+
+
+test("点击收录只等待完整分集，补全及季度发现持久化到后台；重复点击无上游等待", async () => {
+  identityFixtures = undefined;
+  regressionSearch = false;
+  sourceFail = false;
+  available = [fixture(10001, "快速收录第一季", "快测制作"), fixture(10002, "快速收录第二季", "快测制作")];
+  sourceCalls.length = 0;
+  const start = performance.now();
+  const result = await execute("import", { sourceId: "test-season-10001", query: "快速收录" }, admin);
+  console.log(`快速收录 fixture 前台耗时 ${Math.round(performance.now() - start)}ms`);
+  assert.match(result.redirect!, /^\/subject\//);
+  assert.equal(sourceCalls.filter(p => p === "/episodes").length, 1);
+  assert.ok(!sourceCalls.some(p => ["/search", "/seasons", "/season-identity"].includes(p)));
+  const season = await db.season.findUniqueOrThrow({ where: { sourceId: "test-season-10001" } });
+  assert.equal(await db.episode.count({ where: { seasonId: season.id } }), 3);
+  const sync = await db.catalogJob.findFirstOrThrow({ where: { kind: "season-sync", sourceId: season.sourceId } });
+  assert.equal(sync.status, "PENDING");
+  await execute("collection", { seasonId: season.id, status: "DOING", private: true, rating: 8, comment: "保留追剧记录" }, admin);
+  const collection = await db.collection.findUniqueOrThrow({ where: { userId_seasonId: { userId: admin.id, seasonId: season.id } } });
+  sourceFail = true;
+  sourceCalls.length = 0;
+  await execute("import", { sourceId: season.sourceId }, admin);
+  assert.equal(sourceCalls.length, 0);
+  assert.equal(await db.catalogJob.count({ where: { kind: "season-sync", sourceId: season.sourceId } }), 1);
+  await db.catalogJob.update({ where: { id: sync.id }, data: { createdAt: new Date(0) } });
+  try {
+    await processCatalogJobs(1);
+    const failed = await db.catalogJob.findUniqueOrThrow({ where: { id: sync.id } });
+    assert.equal(failed.status, "PENDING");
+    assert.equal(failed.attempts, 1);
+    assert.ok(failed.error);
+    assert.equal(await db.episode.count({ where: { seasonId: season.id } }), 3);
+  } finally { sourceFail = false; }
+  await db.catalogJob.update({ where: { id: sync.id }, data: { availableAt: new Date(0) } });
+  await processCatalogJobs(1);
+  assert.equal((await db.catalogJob.findUniqueOrThrow({ where: { id: sync.id } })).status, "DONE");
+  const discovery = await db.catalogJob.findFirstOrThrow({ where: { kind: "season-discovery", sourceId: season.sourceId } });
+  await db.catalogJob.update({ where: { id: discovery.id }, data: { createdAt: new Date(0) } });
+  await processCatalogJobs(1);
+  assert.equal((await db.catalogJob.findUniqueOrThrow({ where: { id: discovery.id } })).status, "DONE");
+  assert.equal((await db.season.findUniqueOrThrow({ where: { sourceId: "test-season-10002" } })).seriesId, season.seriesId);
+  assert.equal(await db.subscription.count({ where: { seriesId: season.seriesId } }), 0);
+  assert.deepEqual(await db.collection.findUniqueOrThrow({ where: { id: collection.id } }), collection);
+  assert.equal((await db.season.findUniqueOrThrow({ where: { id: season.id } })).syncError, null);
+  // Finished jobs can be requested again, and deletion removes the pending work.
+  await execute("import", { sourceId: season.sourceId }, admin);
+  assert.equal((await db.catalogJob.findUniqueOrThrow({ where: { id: sync.id } })).status, "PENDING");
+  await execute("admin.catalog.delete", { kind: "season", id: season.id, confirmation: season.title }, admin);
+  assert.equal(await db.catalogJob.count({ where: { sourceId: season.sourceId, kind: { in: ["season-sync", "season-discovery"] } } }), 0);
+  await assert.rejects(() => execute("import", { sourceId: season.sourceId }, b), /管理员删除/);
 });

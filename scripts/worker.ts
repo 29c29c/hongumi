@@ -23,8 +23,8 @@ async function runCatalog() {
   try { await processCatalogJobs(2); } catch(e) { console.error("[catalog]", e instanceof Error ? e.message : "同步失败"); } finally { catalogRunning = false; }
 }
 await repairSeriesNames();
-await run();
 void runCatalog();
+void run();
 const timer = setInterval(run, 30000);
 const catalogTimer = setInterval(runCatalog, 5000);
 for (const signal of ["SIGINT", "SIGTERM"])
