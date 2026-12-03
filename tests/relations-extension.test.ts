@@ -37,6 +37,10 @@ async function search() {
     // 游标
   return results;
 }
+async function fetchAppEpisodes(sid) { return {}; }
+/** 取单剧元信息 */
+async function getEpisodes(seriesId) {}
+/** 批量取剧集元数据。 */
 module.exports = {};`,
     );
     writeFileSync(

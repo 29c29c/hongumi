@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import type { HongguoJob } from "@prisma/client";
 import { db, type Tx } from "./db";
-import { detailSource } from "./upstream";
+import { detailSource, SourceReadError } from "./upstream";
+import { importFailure } from "./hongguo-import-errors";
 import { saveDetail } from "./catalog";
 import {
   categories,
@@ -267,7 +268,13 @@ export async function hongguoAccountState(userId: string) {
 }
 export async function hongguoLibrary(
   userId: string,
-  input: { catalogued?: string; category?: string; q?: string; page?: string },
+  input: {
+    catalogued?: string;
+    category?: string;
+    collected?: string;
+    q?: string;
+    page?: string;
+  },
 ) {
   const b = await db.hongguoBinding.findUnique({
     where: { userId },
@@ -279,7 +286,18 @@ export async function hongguoLibrary(
       : "all",
     q = (input.q || "").trim().slice(0, 120),
     catalogued = input.catalogued !== "no";
-  const condition = Prisma.sql`m."bindingId"=${b.id} ${cat !== "all" ? Prisma.sql`AND m.category=${cat}` : Prisma.empty} ${q ? Prisma.sql`AND strpos(lower(COALESCE(s.title,m.title)),lower(${q}))>0` : Prisma.empty} AND ${catalogued ? Prisma.sql`s.id IS NOT NULL` : Prisma.sql`s.id IS NULL`}`;
+  const collected =
+    catalogued && ["yes", "no"].includes(input.collected || "")
+      ? input.collected
+      : "all";
+  const ownCollection = Prisma.sql`EXISTS (SELECT 1 FROM "Collection" c WHERE c."seasonId"=s.id AND c."userId"=${userId})`;
+  const collectionFilter =
+    collected === "yes"
+      ? Prisma.sql`AND ${ownCollection}`
+      : collected === "no"
+        ? Prisma.sql`AND NOT ${ownCollection}`
+        : Prisma.empty;
+  const condition = Prisma.sql`m."bindingId"=${b.id} ${cat !== "all" ? Prisma.sql`AND m.category=${cat}` : Prisma.empty} ${q ? Prisma.sql`AND strpos(lower(COALESCE(s.title,m.title)),lower(${q}))>0` : Prisma.empty} AND ${catalogued ? Prisma.sql`s.id IS NOT NULL` : Prisma.sql`s.id IS NULL`} ${collectionFilter}`;
   const [count] = await db.$queryRaw<
     { total: number }[]
   >`SELECT COUNT(DISTINCT m."sourceId")::int AS total FROM "HongguoMember" m LEFT JOIN "Season" s ON s."sourceId"=m."sourceId" WHERE ${condition}`;
@@ -644,6 +662,7 @@ async function importItem(job: HongguoJob, adapter: AccountAdapter) {
     });
     return;
   }
+  let phase: "detail" | "save" = "detail";
   try {
     if (
       await db.catalogBlock.findUnique({
@@ -659,6 +678,7 @@ async function importItem(job: HongguoJob, adapter: AccountAdapter) {
       : await adapter.pace(`catalog:${binding.uid}`, () =>
           adapter.detail(item.sourceId, { skipIdentity: true }),
         );
+    phase = "save";
     await db.$transaction(
       async (tx) => {
         await lockUser(tx, binding.userId);
@@ -705,12 +725,29 @@ async function importItem(job: HongguoJob, adapter: AccountAdapter) {
       { timeout: 30000 },
     );
   } catch (e) {
+    const failure = importFailure(e, phase);
+    console.warn(
+      "[hongguo-account] import-check",
+      JSON.stringify({ sourceId: item.sourceId, ...failure.diagnostic }),
+    );
+    if (
+      e instanceof SourceReadError &&
+      (e.code === "RATE" ||
+        e.code === "NETWORK" ||
+        (e.code === "HTTP" &&
+          [401, 403, 500, 502, 503, 504].includes(e.status || 0)))
+    ) {
+      throw new AccountError(
+        e.code === "RATE" ? "RATE" : "NETWORK",
+        failure.message,
+      );
+    }
     if (
       e instanceof AccountError &&
       ["NETWORK", "RATE", "RISK", "AUTH"].includes(e.kind)
     )
       throw e;
-    // Metadata failures have sanitized fixed text, never upstream URLs/credentials.
+    // Persist only the fixed diagnostic message, never an arbitrary upstream/DB error.
     await db.$transaction(async (tx) => {
       if (
         !(await tx.hongguoJob.findFirst({
@@ -722,10 +759,7 @@ async function importItem(job: HongguoJob, adapter: AccountAdapter) {
         where: { id: item.id },
         data: {
           status: "FAILED",
-          error:
-            e instanceof AccountError
-              ? e.message
-              : "资料或完整分集读取失败，请稍后重试",
+          error: failure.message,
         },
       });
       await tx.hongguoJob.update({

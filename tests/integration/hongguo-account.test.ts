@@ -521,3 +521,181 @@ test("手机资料仍是游客时不提交新绑定，旧片单保留且诊断�
   );
   await unbindHongguo(alice);
 });
+
+test("本站收藏筛选按本人全部状态与私密收藏判断，分类去重和分页计数一致", async () => {
+  const binding = await bind();
+  const statuses = ["WISH", "DOING", "DONE", "ON_HOLD", "DROPPED"] as const;
+  const ids: string[] = [];
+  for (let i = 0; i < 25; i++) {
+    const sourceId = `99120000000000${String(i).padStart(5, "0")}`;
+    const season = await db.season.create({
+      data: {
+        sourceId,
+        title: `本站收藏筛选测试 ${i}`,
+        series: {
+          create: {
+            title: `本站收藏筛选测试 ${i}`,
+            normalizedTitle: `collection-filter-${i}`,
+          },
+        },
+      },
+    });
+    ids.push(season.id);
+    await db.hongguoMember.create({
+      data: {
+        bindingId: binding.id,
+        category: "favorite",
+        sourceId,
+        title: season.title,
+      },
+    });
+    if (i === 0 || i === 5)
+      await db.hongguoMember.create({
+        data: {
+          bindingId: binding.id,
+          category: "like",
+          sourceId,
+          title: season.title,
+        },
+      });
+    if (i < 5)
+      await db.collection.create({
+        data: {
+          userId: alice,
+          seasonId: season.id,
+          status: statuses[i],
+          private: i === 0,
+        },
+      });
+    if (i === 5)
+      await db.collection.create({
+        data: {
+          userId: bob,
+          seasonId: season.id,
+          status: "DONE",
+          private: true,
+        },
+      });
+  }
+  const query = {
+    catalogued: "yes",
+    category: "favorite",
+    q: "本站收藏筛选测试",
+  };
+  const all = await hongguoLibrary(alice, query),
+    yes = await hongguoLibrary(alice, { ...query, collected: "yes" }),
+    no = await hongguoLibrary(alice, { ...query, collected: "no" });
+  assert.equal(all.total, 25);
+  assert.equal(all.pages, 2);
+  assert.equal(yes.total, 5);
+  assert.equal(yes.pages, 1);
+  assert.equal(no.total, 20);
+  assert.equal(no.pages, 1);
+  assert.equal(yes.rows.filter((r) => r.private).length, 1);
+  assert.equal(
+    (await hongguoLibrary(alice, { ...query, collected: "bad-value" })).total,
+    25,
+  );
+  assert.equal(
+    (
+      await hongguoLibrary(alice, {
+        ...query,
+        category: "like",
+        collected: "yes",
+      })
+    ).total,
+    1,
+  );
+  assert.equal(
+    (
+      await hongguoLibrary(alice, {
+        ...query,
+        category: "like",
+        collected: "no",
+      })
+    ).total,
+    1,
+  );
+  await db.collection.create({
+    data: { userId: alice, seasonId: ids[6], status: "WISH" },
+  });
+  assert.equal(
+    (await hongguoLibrary(alice, { ...query, collected: "no" })).total,
+    19,
+  );
+  await db.collection.delete({
+    where: { userId_seasonId: { userId: alice, seasonId: ids[0] } },
+  });
+  assert.equal(
+    (await hongguoLibrary(alice, { ...query, collected: "yes" })).total,
+    5,
+  );
+  await db.hongguoMember.create({
+    data: {
+      bindingId: binding.id,
+      sourceId: "9912999999999999999",
+      category: "favorite",
+      title: "待收录筛选测试",
+    },
+  });
+  assert.equal(
+    (
+      await hongguoLibrary(alice, {
+        catalogued: "no",
+        q: "待收录筛选测试",
+        collected: "yes",
+      })
+    ).total,
+    1,
+  );
+  const series = await db.season.findMany({
+    where: { id: { in: ids } },
+    select: { seriesId: true },
+  });
+  await db.season.deleteMany({ where: { id: { in: ids } } });
+  await db.series.deleteMany({
+    where: { id: { in: series.map((s) => s.seriesId) } },
+  });
+  await unbindHongguo(alice);
+});
+
+test("元数据服务 502 保留未处理项并退避，不把整批盲目标为分集失败", async () => {
+  const { SourceReadError } = await import("../../src/lib/upstream");
+  await bind();
+  await sync({
+    ...adapter,
+    page: async () => ({
+      items: [item(other)],
+      next: null,
+      complete: true,
+      unresolved: 0,
+    }),
+  });
+  const member = (await hongguoLibrary(alice, { catalogued: "no" })).rows[0];
+  const result = await requestHongguoImport(alice, [member.id]);
+  const logs: string[] = [];
+  const original = console.warn;
+  try {
+    console.warn = (...values: unknown[]) => logs.push(values.join(" "));
+    await step({
+      ...adapter,
+      detail: async () => {
+        throw new SourceReadError("HTTP", "private raw response", 502);
+      },
+    });
+  } finally {
+    console.warn = original;
+  }
+  const job = await db.hongguoJob.findUniqueOrThrow({
+    where: { id: result.jobId },
+    include: { items: true },
+  });
+  assert.equal(job.status, "PENDING");
+  assert.equal(job.attempts, 1);
+  assert.match(job.error || "", /HTTP 502/);
+  assert.equal(job.items[0].status, "PENDING");
+  assert.equal(logs.length, 1);
+  assert.ok(logs[0].includes('"phase":"detail"'));
+  assert.ok(!logs[0].includes("private raw response"));
+  await unbindHongguo(alice);
+});

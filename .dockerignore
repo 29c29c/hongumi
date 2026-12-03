@@ -7,3 +7,4 @@ node_modules
 *.tsbuildinfo
 test-results
 playwright-report
+hongumi-download

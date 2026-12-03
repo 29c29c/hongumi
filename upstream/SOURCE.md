@@ -57,3 +57,11 @@
 账号设备初始化复用固定上游 `playback-device.js` 的 ttEncrypt 注册请求构造（`log5-applog-lf.fqnovel.com`），经内部 `/account-sign` 的 `registerDevice` 动作仅生成匿名注册请求描述，web/worker 在原有全站限流下发送。此动作不使用或重置播放设备缓存，也不接收个人 Cookie；注册成功的身份随该次账号授权加密保存。兼容 `device_id_str/install_id_str` 与无损解析的 `device_id/install_id`，拒绝零值和已失真数值。不再使用简化的 `log.snssdk.com` 明文 JSON 初始化。更新本修复须同时重建 `hongguo web worker`，无新增数据库迁移。
 
 扫码资料验证兼容两类已观察接口：一般账号资料 `/reading/user/info/v1/` 与 [QrMobileVerifier 的扫码资料路径](https://github.com/dddmiku/hongguo-tv/blob/main/app/src/main/java/cn/hongguo/tv/account/QrMobileVerifier.java) `/reading/user/info/v`。首个接口 HTTP／业务成功但无可用身份时，最多补读一次后一固定路径，不更换设备或凭据；网络、HTTP 授权拒绝、业务风控不会触发兼容读取。账号身份保留服务端返回的安全整数、长 ID 或允许字符集内的不透明字符串；跳过零值占位，拒绝游客与失真整数，仍须至少一类片单实际可读后才提交绑定。该兼容修复未访问真实个人账号，也不能单凭错误文字确认生产接口的实际返回。
+
+## 完整分集元数据读取修复
+
+固定上游的旧 `/novel/player/multi_video_detail/v1/` 详情链路可能返回空 data；官网页中的 `vid_list` 也可能仅含预览标识。新增 `metadata-detail.cjs`，用现有 `playback-device.js` 的缓存匿名注册身份与 `pure-sign.signPlaybackV5`，只请求 `POST https://reading.snssdk.com/novel/player/video_detail/v1/` 的 `{series_id}` 元数据，不调用模型、取流或账号接口。保留 64 位 ID，核对返回作品身份、标称集数、全部分集 ID 与连续唯一编号；只有完整数据才进入原有分集解析及缓存。
+
+构建扩展替换 `/episodes` 的旧详情读取及不完整官网回退，缓存命名空间更新为 `hongumi-episodes-v2`；同剧在途请求复用，429／业务风控冷却至少 30 分钟并尊重更长的 Retry-After，不主动更换设备或尝试其他路径。数据源透传固定分类的完整性／格式诊断，站点不向用户暴露任意上游正文。
+
+实际验证《搂在怀里的校花是大佬第二季》源 ID `7694138516845890585`：旧链路 502；新链路返回完整 120 集，通过本站实际批量收录 worker 写入隔离测试数据库，编号 1–120，个人收藏数量仍为 0。该实测未使用个人红果账号凭据，生产出口仍需部署后验证。本修复需要同时重建 `hongguo web worker`。

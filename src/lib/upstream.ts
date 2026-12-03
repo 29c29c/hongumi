@@ -26,6 +26,9 @@ export type SourceDetail = SourceSeason & {
     duration: number;
   }[];
 };
+export class SourceReadError extends Error {
+  constructor(public code: "HTTP" | "NETWORK" | "FORMAT" | "INCOMPLETE" | "MISMATCH" | "UNAVAILABLE" | "RATE", message: string, public status?: number) { super(message); }
+}
 let cachedKey = "";
 const sourceId = z
   .string()
@@ -80,15 +83,22 @@ async function request(
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60000)]) : AbortSignal.timeout(60000),
     });
     if (res.status === 401 || res.status === 403) cachedKey = "";
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      let code: SourceReadError["code"] = res.status === 429 ? "RATE" : "HTTP";
+      try {
+        const body=await res.json(),safe=body?.safe_response;
+        if(safe?.known_risk_code===true || safe?.risk_keyword===true)code="RATE";
+        else if(["FORMAT","INCOMPLETE","MISMATCH","UNAVAILABLE"].includes(safe?.metadata_error))code=safe.metadata_error;
+      } catch {}
+      throw new SourceReadError(code,`红果数据服务暂不可用：HTTP ${res.status}`,res.status);
+    }
     const data = await res.json();
     if (!data || typeof data !== "object" || data.error || data.ok === false)
-      throw new Error("上游返回错误");
+      throw new SourceReadError("FORMAT","红果数据服务返回格式异常");
     return data;
   } catch (e) {
-    throw new Error(
-      `红果数据服务暂不可用：${e instanceof Error ? e.message : "连接失败"}`,
-    );
+    if(e instanceof SourceReadError)throw e;
+    throw new SourceReadError("NETWORK", "红果数据服务连接失败或超时");
   }
 }
 export async function searchSourcePage(q: string, offset = 0, signal?: AbortSignal, limit = 20) {
@@ -108,12 +118,12 @@ export async function detailSource(id: string, options: { skipIdentity?: boolean
   sourceId.parse(id);
   const data = await request("/episodes", { series_id: id });
   const meta = z.record(z.string(), z.unknown()).parse(data.meta);
-  if (!Array.isArray(data.episodes)) throw new Error("红果分集响应格式异常");
+  if (!Array.isArray(data.episodes)) throw new SourceReadError("FORMAT", "红果分集响应格式异常");
   const item = sourceItem(meta);
   if (/已下架|已删除|已失效|资源不存在|作品不存在/.test(string(meta.status))
     || /^(?:(?:该|本)?(?:作品|短剧|视频|资源))?(?:已下架|已删除|已失效|不存在)[！!。.]?$/.test(item.title.trim()))
-    throw new Error("上游条目已不可用，已保留本地资料");
-  if (item.sourceId !== id) throw new Error("红果条目 ID 不一致");
+    throw new SourceReadError("UNAVAILABLE", "上游条目已不可用，已保留本地资料");
+  if (item.sourceId !== id) throw new SourceReadError("MISMATCH", "红果条目 ID 不一致");
   const episodes = data.episodes.map((ep: Record<string, unknown>) => ({
     sourceId: sourceId.parse(ep.vid),
     number: z.number().int().positive().parse(integer(ep.index)),
@@ -127,8 +137,8 @@ export async function detailSource(id: string, options: { skipIdentity?: boolean
     new Set(episodes.map((e) => e.sourceId)).size !== episodes.length ||
     episodes.some((e, i) => e.number !== i + 1)
   )
-    throw new Error(
-      `分集不完整或编号重复：返回 ${episodes.length} 集 / 标称 ${item.episodeCount} 集`,
+    throw new SourceReadError(
+      "INCOMPLETE", `分集不完整或编号重复：返回 ${episodes.length} 集 / 标称 ${item.episodeCount} 集`,
     );
   const identity = options.skipIdentity ? undefined : await sourceIdentity(id);
   return {

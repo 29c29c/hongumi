@@ -1,0 +1,150 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+const sid = "7694138516845890585";
+function setup(override: Record<string, unknown> = {}, status = 200) {
+  let calls = 0,
+    devices = 0;
+  const module = { exports: {} as { read: (id: string) => Promise<any> } };
+  class Risk extends Error {
+    safeResponse?: unknown;
+  }
+  const video = {
+    series_id: sid,
+    series_title: "完整分集测试",
+    episode_cnt: 2,
+    video_list: [
+      { vid: "7694138516845890601", vid_index: 1 },
+      { vid: "7694138516845890602", vid_index: 2 },
+    ],
+    ...override,
+  };
+  runInNewContext(
+    readFileSync(
+      new URL("../upstream/metadata-detail.cjs", import.meta.url),
+      "utf8",
+    ),
+    {
+      module,
+      exports: module.exports,
+      Buffer,
+      require: (path: string) => {
+        if (path === "./playback-device")
+          return {
+            getPlaybackDevice: async (options?: unknown) => {
+              assert.equal(options, undefined);
+              devices++;
+              return {
+                device_id: "123456789012345",
+                iid: "123456789012346",
+                cdid: "12345678-1234-1234-1234-123456789012",
+              };
+            },
+          };
+        if (path === "../core/pure-sign")
+          return {
+            signPlaybackV5: (base: string) => ({
+              url: base,
+              headers: { "x-medusa": "fixture" },
+            }),
+          };
+        if (path === "../core/safeguards")
+          return {
+            throttle: () => ({ wait: async () => {} }),
+            ApiError: Error,
+            RiskControlError: Risk,
+            AuthExpiredError: Error,
+            checkResponse: () => {},
+          };
+        if (path === "../util/http")
+          return {
+            send: async (request: any) => {
+              calls++;
+              assert.equal(
+                request.url,
+                "https://reading.snssdk.com/novel/player/video_detail/v1/",
+              );
+              assert.equal(request.method, "POST");
+              assert.equal(request.followRedirect, false);
+              assert.deepEqual(JSON.parse(request.body.toString()), {
+                series_id: sid,
+              });
+              assert.ok(
+                !Object.keys(request.headers).some((k) =>
+                  /cookie|token/i.test(k),
+                ),
+              );
+              return {
+                status,
+                text: () =>
+                  JSON.stringify({
+                    code: 0,
+                    data: { video_data: video },
+                  }).replace(
+                    '"vid":"7694138516845890601"',
+                    '"vid":7694138516845890601',
+                  ),
+              };
+            },
+          };
+        throw Error(path);
+      },
+    },
+  );
+  return { read: module.exports.read, counts: () => ({ calls, devices }) };
+}
+test("公开完整分集只访问资料接口，长 ID 无损且同剧在途请求复用", async () => {
+  const adapter = setup();
+  const [a, b] = await Promise.all([adapter.read(sid), adapter.read(sid)]);
+  assert.equal(a, b);
+  assert.equal(a.video_list[0].vid, "7694138516845890601");
+  assert.equal(a.video_list.length, 2);
+  assert.deepEqual(adapter.counts(), { calls: 1, devices: 1 });
+});
+test("拒绝预览、错剧、重复编号或分集 ID；允许完整但无序的来源列表", async () => {
+  await assert.rejects(() => setup({ episode_cnt: 120 }).read(sid), /完整分集/);
+  await assert.rejects(
+    () => setup({ series_id: "7694138516845890586" }).read(sid),
+    /身份/,
+  );
+  await assert.rejects(
+    () =>
+      setup({
+        video_list: [
+          { vid: "7694138516845890601", vid_index: 1 },
+          { vid: "7694138516845890601", vid_index: 2 },
+        ],
+      }).read(sid),
+    /分集身份/,
+  );
+  await assert.rejects(
+    () =>
+      setup({
+        video_list: [
+          { vid: "7694138516845890601", vid_index: 1 },
+          { vid: "7694138516845890602", vid_index: 1 },
+        ],
+      }).read(sid),
+    /分集身份/,
+  );
+  const rows = await setup({
+    video_list: [
+      { vid: "7694138516845890602", vid_index: 2 },
+      { vid: "7694138516845890601", vid_index: 1 },
+    ],
+  }).read(sid);
+  assert.equal(rows.video_list.length, 2);
+});
+test("公开资料限流立即拒绝，不能轮换身份或自动多打请求", async () => {
+  const adapter = setup({}, 429);
+  await assert.rejects(() => adapter.read(sid), /限流/);
+  assert.deepEqual(adapter.counts(), { calls: 1, devices: 1 });
+  await assert.rejects(() => adapter.read(sid), /限流/);
+  assert.deepEqual(adapter.counts(), { calls: 1, devices: 1 });
+  await assert.rejects(
+    () => adapter.read("https://evil.example/"),
+    /Invalid source ID/,
+  );
+  assert.deepEqual(adapter.counts(), { calls: 1, devices: 1 });
+});

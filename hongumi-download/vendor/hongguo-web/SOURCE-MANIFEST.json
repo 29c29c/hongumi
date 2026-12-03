@@ -1,0 +1,30 @@
+{
+  "repository": "https://github.com/sunnysky123/hongguo-web",
+  "commit": "c8b6c61e709fec5145490fbcb77fbca30eaa199d",
+  "sha256": {
+    "server/src/service/client.js": "b0d1ed004cb168f1b12cac8c8ded77ccf23e4f7583ab9621942db6eb68ea8ab6",
+    "server/src/util/json.js": "ca1794f1110083510200000ab67ac1634aa8a1d48fda3198d582882c8a40c977",
+    "server/src/util/log.js": "2448a7558e71e217733b10b383af322ac6e34d153dda01fc0b2ab674afef4a5f",
+    "server/src/util/config.js": "8b29dbc12c4f1896c041c038d827e46d9fa8d836220370fb8950e11b48b45802",
+    "server/src/util/crypto.js": "1883a3c96dbbf732fbc76a7e3695bca17d93e3bb3d5e6ad23b87bd4bc1def893",
+    "server/src/util/http.js": "563717b5d0f5ec281b8f2e1b260d1dd62b1b8e2832ebfc9ea189c1a799d1ae61",
+    "server/src/core/device.js": "3fb777f5be69290699b16fd49611f2bf7d7a9e181a774abf925a462e5ecabccc",
+    "server/src/core/keystore.js": "2291b8943f7a5ea6abdb65a5d4b0e775da52d6f09fea5d46eb2fc199f32e50e8",
+    "server/src/core/safeguards.js": "fdeddf8fb03556828f8f2a27f4307f73ee747c0c44d0d665efd1f91f02b0d0b8",
+    "server/src/util/common.js": "3a30daf1d65d71132959c0e6e40288c6eee48dd14d016af8e6561cc54243be22",
+    "server/src/core/pure-sign.js": "be65564b42582785b53e96f73a51b2b5384a5c28aac98be4652a59db116d2ab1",
+    "server/src/core/thl-sign.js": "6b71fc626a28dec2f88f9601659e4bf163c21219166317eac481facd498d512a",
+    "server/src/service/web-source.js": "acbdedf44d982eaca9872ad6feb6cc541b784821df372d027673347d587f5f0f",
+    "server/src/util/season.js": "e139b3baefbdd72fae0a8d6bb5068bac6f8aa3239d67d99a701210b7e6ab8f25",
+    "server/src/service/stream.js": "4bfd28ac7dd72d3a734915e390728ff45c55f550cc5b1bb8c58f4b3ee00afd67",
+    "server/src/core/mp4.js": "2cdf08dab852cad88de07051c452d5507520c2b710e0d4cc28cab23da621e092",
+    "server/src/core/spade.js": "7208ef4de1072ada2f862cbe3ec5bb824d61811641cee6a7db7f62a71638d229",
+    "server/src/service/app-source.js": "184b7ff79fdc7c27ab5a12b00c046d257245f89e1d49fb75c37c12d7309be709",
+    "server/src/service/playback-device.js": "3c992373f2ac6b5b4898d3aeeb24e0d088659c5e0631596999c30da862e29b49",
+    "server/src/service/upstream-guard.js": "4f51ef2c6b5a55507b6051da97bfc0df2037b6c6132ccad19dc0ad1e5dcf4b89",
+    "LICENSE": "de56096a239ba62f45642f1a45fb228b8725312070c7f708aa5f737768e44e5d",
+    "README.md": "38be94f16eb3ba55e188d4d59523b34fcfa8204e01c7d6fe0540176eef75e64f",
+    "package.json": "04100fc6dec2289b8aedbdcffa0c007c02980653e3a3f71daacf061f0abde444",
+    "server/config/config.json": "3a8d02e759f9e96b56314a96fa0c5dab8731911f4e77922fbd803ef248e440ff"
+  }
+}

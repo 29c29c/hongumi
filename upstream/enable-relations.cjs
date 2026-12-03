@@ -116,3 +116,31 @@ function hongumiAccountRegistration() {
 }
 module.exports = { getPlaybackDevice, resetPlaybackDevice, hongumiAccountRegistration };`
 ));
+
+// Current complete metadata endpoint with one cached registered anonymous device.
+fs.copyFileSync(path.join(__dirname,"metadata-detail.cjs"),path.join(root,"server/src/service/hongumi-metadata-detail.cjs"));
+patch("server/src/service/client.js","hongumi-complete-episodes-v2",s=>{
+  const start=s.indexOf("async function fetchAppEpisodes(sid) {");
+  const end=s.indexOf("\n/** 取单剧元信息",start);
+  if(start<0||end<0)throw new Error("Unsupported upstream episode reader");
+  let next=s.slice(0,start)+`// hongumi-complete-episodes-v2: public metadata; no account/playback requests.
+async function fetchAppEpisodes(sid) {
+  const raw=await require('./hongumi-metadata-detail.cjs').read(sid);
+  return parseEpisodeDetail(sid,raw);
+}
+`+s.slice(end);
+  const getStart=next.indexOf("async function getEpisodes(seriesId) {");
+  const getEnd=next.indexOf("\n/** 批量取剧集元数据。 */",getStart);
+  if(getStart<0||getEnd<0)throw new Error("Unsupported upstream episode cache");
+  next=next.slice(0,getStart)+`async function getEpisodes(seriesId) {
+    const sid=String(seriesId),ck=Safeguards.cacheKey('hongumi-episodes-v2',sid);
+    const cached=Safeguards.cacheGet(ck);
+    if(cached!==null)return Json.optObj(cached);
+    const result=await fetchAppEpisodes(sid);
+    Safeguards.cacheSet(ck,result,EPISODE_CACHE_TTL_SEC);
+    return result;
+  }
+`+next.slice(getEnd);
+  // Do not fall back to a website preview and mislabel it as a complete season.
+  return next.replaceAll("Safeguards.cacheKey('episodes',", "Safeguards.cacheKey('hongumi-episodes-v2',");
+});

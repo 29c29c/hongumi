@@ -1,0 +1,181 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { safeName, keyOf, validMP4, inside } from './storage.mjs';
+
+export class Queue {
+  constructor(store, engine, resolveEpisodes) { this.store = store; this.engine = engine; this.resolveEpisodes = resolveEpisodes; this.accounts = new Map(); this.current = null; this.busy = false; this.needsReset = false; }
+  attach(origin, user) {
+    this.detach();
+    const id = keyOf(`${origin}\n${user.id}`);
+    if (!this.accounts.has(id)) this.accounts.set(id, this.store.open(origin, user));
+    this.current = this.accounts.get(id);
+    return this.current;
+  }
+  detach() {
+    if (this.current) {
+      for (const job of Object.values(this.current.state.jobs))
+        if (['queued', 'running'].includes(job.status)) job.status = 'paused';
+      this.current.save(); this.current = null;
+    }
+  }
+  context() { if (!this.current) throw new Error('请先登录'); return this.current; }
+  file(ctx, job, ep) { return ctx.dir(job.folder, `第${String(ep.number).padStart(3, '0')}集.mp4`); }
+  reconcile(ctx, job) {
+    let done = 0;
+    for (const ep of job.episodes) {
+      if (ep.status === 'done' && validMP4(this.file(ctx, job, ep), ep.size)) done++;
+      else if (ep.status === 'done') { ep.status = 'pending'; ep.error = '文件缺失或无效'; }
+    }
+    job.done = done;
+    const complete = job.episodes.length >= job.expected && job.episodes.length > 0 && done === job.episodes.length;
+    if (complete) job.status = 'done';
+    else if (job.status === 'done') job.status = done ? 'partial' : 'paused';
+    return complete;
+  }
+  updateItems(items) {
+    const ctx = this.context();
+    ctx.state.items = items; ctx.state.syncedAt = new Date().toISOString();
+    for (const item of items) {
+      const job = ctx.state.jobs[item.sourceId];
+      if (job) { job.expected = Math.max(job.expected, item.episodeCount); this.reconcile(ctx, job); }
+    }
+    ctx.save();
+  }
+  list(query) {
+    const ctx = this.context();
+    const all = ctx.state.items.map(item => {
+      const job = ctx.state.jobs[item.sourceId];
+      if (job) this.reconcile(ctx, job);
+      return { ...item, downloadStatus: job?.status || 'new', done: job?.done || 0,
+        total: job ? Math.max(job.episodes.length, job.expected) : item.episodeCount,
+        error: job?.error || null, folder: job ? path.join('downloads', ctx.state.folder, job.folder) : null };
+    });
+    const q = (query.get('q') || '').trim().toLocaleLowerCase();
+    const status = query.get('status') || 'ALL';
+    const filtered = all.filter(item => (!q || item.title.toLocaleLowerCase().includes(q)) &&
+      (status === 'ALL' || item.status === status) && !(query.get('hideDone') === '1' && item.downloadStatus === 'done'));
+    const pages = Math.max(1, Math.ceil(filtered.length / 20));
+    const page = Math.max(1, Math.min(pages, Math.floor(Number(query.get('page')) || 1)));
+    ctx.save();
+    return { items: filtered.slice((page - 1) * 20, page * 20), page, pages, total: filtered.length,
+      collectionTotal: all.length, completed: all.filter(i => i.downloadStatus === 'done').length,
+      active: Object.values(ctx.state.jobs).filter(j => ['running', 'queued'].includes(j.status)).length,
+      syncedAt: ctx.state.syncedAt };
+  }
+  enqueue(ids) {
+    const ctx = this.context();
+    if (!Array.isArray(ids) || !ids.length || ids.length > 500 || ids.some(id => typeof id !== 'string')) throw new Error('每批请选择 1–500 部短剧');
+    const requested = [...new Set(ids)].map(id => ctx.state.items.find(item => item.id === id));
+    if (requested.some(item => !item)) throw new Error('选择中包含不属于当前收藏的条目，请刷新');
+    let count = 0;
+    for (const item of requested) {
+      if (!/^\d{10,30}$/.test(item.sourceId)) continue;
+      let job = ctx.state.jobs[item.sourceId];
+      if (!job) {
+        const base = safeName(item.title);
+        const used = new Set(Object.values(ctx.state.jobs).map(j => j.folder));
+        // Also protect pre-existing folders that have no manifest.
+        const folder = used.has(base) || fs.existsSync(ctx.dir(base)) ? `${base}_${item.sourceId}` : base;
+        job = ctx.state.jobs[item.sourceId] = { sourceId: item.sourceId, seasonId: item.seasonId, title: item.title, folder,
+          expected: item.episodeCount, episodes: [], status: 'new', done: 0, error: null };
+      }
+      if (this.reconcile(ctx, job) || ['queued', 'running'].includes(job.status)) continue;
+      if (['paused', 'failed', 'partial'].includes(job.status)) this.needsReset = true;
+      job.status = 'queued'; job.error = null; count++;
+    }
+    ctx.save(); this.pump(); return count;
+  }
+  control(action, sourceId) {
+    const ctx = this.context();
+    const jobs = sourceId ? [ctx.state.jobs[sourceId]].filter(Boolean) : Object.values(ctx.state.jobs);
+    if (!['pause', 'cancel', 'resume'].includes(action)) throw new Error('未知任务操作');
+    for (const job of jobs) {
+      if (action === 'pause' && ['queued', 'running'].includes(job.status)) job.status = 'paused';
+      if (action === 'cancel' && job.status !== 'done') job.status = 'cancelled';
+      if (action === 'resume' && !['done', 'queued', 'running'].includes(job.status) && (sourceId || job.status !== 'cancelled')) { job.status = 'queued'; job.error = null; }
+    }
+    if (action === 'resume') this.needsReset = true;
+    ctx.save(); this.pump();
+  }
+  details(sourceId) {
+    const ctx = this.context(); const job = ctx.state.jobs[sourceId];
+    if (!job) throw new Error('没有此任务');
+    this.reconcile(ctx, job); return job;
+  }
+  async pump() {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      while (this.current) {
+        const ctx = this.current;
+        const job = Object.values(ctx.state.jobs).find(j => j.status === 'queued');
+        if (!job) break;
+        if (this.needsReset) { this.engine.reset?.(); this.needsReset = false; }
+        await this.run(ctx, job);
+      }
+    } catch (error) {
+      const ctx = this.current;
+      if (ctx) {
+        for (const job of Object.values(ctx.state.jobs)) if (['running', 'queued'].includes(job.status)) {
+          job.status = 'paused'; job.error = '本地任务记录写入失败，请检查磁盘空间和目录权限';
+        }
+        try { ctx.save(); } catch { /* Keep the prior atomic snapshot intact. */ }
+      }
+    } finally { this.busy = false; }
+  }
+  async run(ctx, job) {
+    job.status = 'running'; ctx.save();
+    const active = () => this.current === ctx && job.status === 'running';
+    try {
+      const episodes = this.resolveEpisodes ? await this.resolveEpisodes(ctx, job) : await this.engine.episodes(job.sourceId);
+      if (!Array.isArray(episodes) || episodes.length < job.expected || !episodes.length) throw new Error('上游分集不完整，未标记完成');
+      const old = new Map(job.episodes.map(ep => [ep.vid, ep]));
+      job.episodes = episodes.map(ep => {
+        const previous = old.get(ep.vid);
+        return previous?.number === ep.number ? { ...previous, ...ep } : { ...ep, status: 'pending' };
+      });
+      job.expected = Math.max(job.expected, episodes.length); this.reconcile(ctx, job); ctx.save();
+      let cursor = 0;
+      const worker = async () => {
+        while (active()) {
+          const ep = job.episodes[cursor++]; if (!ep) break;
+          if (ep.status === 'done') continue;
+          ep.status = 'running'; ep.error = null; ctx.save();
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            try {
+              const source = await this.engine.download(job.sourceId, ep.vid);
+              inside(this.store.root, path.relative(this.store.root, source));
+              if (!validMP4(source)) throw new Error('视频文件结构校验失败');
+              const dest = this.file(ctx, job, ep);
+              fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
+              inside(this.store.root, path.relative(this.store.root, dest));
+              const tmp = inside(this.store.root, path.relative(this.store.root, dest + '.part'));
+              fs.copyFileSync(source, tmp); fs.renameSync(tmp, dest);
+              ep.status = 'done'; ep.size = fs.statSync(dest).size; ep.error = null; break;
+            } catch (error) {
+              ep.error = String(error.message).slice(0, 180); ep.status = 'failed';
+              if (error.blocked) {
+                job.error = ep.error;
+                for (const other of Object.values(ctx.state.jobs)) if (['running', 'queued'].includes(other.status)) other.status = 'paused';
+                break;
+              }
+              if (!active() || attempt === 3) break;
+              await delay(800 * attempt);
+            }
+          }
+          job.done = job.episodes.filter(e => e.status === 'done').length; ctx.save();
+        }
+      };
+      await Promise.all([worker(), worker()]);
+      const complete = this.reconcile(ctx, job);
+      if (!complete && job.status === 'running') job.status = job.done ? 'partial' : 'failed';
+      if (!complete && !job.error && job.episodes.some(ep => ep.status === 'failed')) job.error = '部分集数失败，可重试补集';
+    } catch (error) {
+      job.error = String(error.message).slice(0, 180);
+      if (error.blocked) {
+        for (const other of Object.values(ctx.state.jobs)) if (['running', 'queued'].includes(other.status)) other.status = 'paused';
+      } else if (job.status === 'running') job.status = job.done ? 'partial' : 'failed';
+    } finally { ctx.save(); }
+  }
+}

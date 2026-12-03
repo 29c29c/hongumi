@@ -132,9 +132,12 @@ model Collection {
   private Boolean @default(false)
   rating Int?
   comment String @default("")
+  collectedAt DateTime @default(now())
+  collectedAtSource String @default("created")
   updatedAt DateTime @updatedAt
   @@unique([userId, seasonId])
   @@index([userId, status])
+  @@index([userId, collectedAt, id])
   @@index([seasonId, private])
 }
 model Progress {

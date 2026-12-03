@@ -98,6 +98,7 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
     });
   const [catalogued, setCatalogued] = useState("yes"),
     [category, setCategory] = useState("all"),
+    [collected, setCollected] = useState("all"),
     [q, setQ] = useState(""),
     [search, setSearch] = useState(""),
     [page, setPage] = useState(1);
@@ -121,6 +122,7 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
     const params = new URLSearchParams({
       catalogued,
       category,
+      collected: catalogued === "yes" ? collected : "all",
       q: search,
       page: String(page),
     });
@@ -129,7 +131,7 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
       setLibrary(result);
       setLoading(false);
     }
-  }, [catalogued, category, search, page]);
+  }, [catalogued, category, collected, search, page]);
   useEffect(() => {
     let alive = true;
     refreshAccount().catch((e) => {
@@ -250,11 +252,12 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
       setBusy(false);
     }
   }
-  function filter(next: string, kind: "catalogued" | "category") {
+  function filter(next: string, kind: "catalogued" | "category" | "collected") {
     setSelected(new Map());
     setPage(1);
     if (kind === "catalogued") setCatalogued(next);
-    else setCategory(next);
+    else if (kind === "category") setCategory(next);
+    else setCollected(next);
   }
   const choose = (row: Row, checked: boolean) =>
     setSelected((previous) => {
@@ -435,6 +438,25 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
           </button>
         ))}
       </div>
+      {catalogued === "yes" ? (
+        <div className="hg-tools" aria-label="本站收藏状态">
+          <span>本站是否已收藏：</span>
+          {[
+            ["all", "全部"],
+            ["yes", "已收藏"],
+            ["no", "未收藏"],
+          ].map(([key, label]) => (
+            <button
+              key={key}
+              aria-pressed={collected === key}
+              className={collected === key ? "primary" : ""}
+              onClick={() => filter(key, "collected")}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      ) : null}
       <form
         className="search-bar"
         onSubmit={(e) => {
