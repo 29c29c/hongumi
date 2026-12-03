@@ -264,3 +264,99 @@ export function registrationDevice(raw: unknown, cdid: string) {
     );
   return { device_id, iid, cdid };
 }
+
+const identityFields = [
+  "biz_user_id",
+  "user_id_str",
+  "user_id",
+  "uid",
+] as const;
+type ProfileReason =
+  | "HG_PROFILE_GUEST"
+  | "HG_PROFILE_ID_MISSING"
+  | "HG_PROFILE_SHAPE";
+export type ProfileDiagnostic = {
+  reason: ProfileReason;
+  endpoint?: "profile" | "profileMobile";
+  dataType: string;
+  idFieldTypes: Record<(typeof identityFields)[number], string>;
+  loggedIn: boolean | null;
+  guest: boolean | null;
+};
+export class AccountProfileError extends AccountError {
+  constructor(public diagnostic: ProfileDiagnostic) {
+    const messages: Record<ProfileReason, string> = {
+      HG_PROFILE_GUEST:
+        "官网扫码已确认，但手机账号接口返回游客身份，尚未完成绑定",
+      HG_PROFILE_ID_MISSING:
+        "官网扫码已确认，但手机账号资料缺少可用身份，尚未完成绑定",
+      HG_PROFILE_SHAPE: "手机账号资料结构暂不兼容，尚未完成绑定",
+    };
+    super("AUTH", `${messages[diagnostic.reason]}（${diagnostic.reason}）`);
+  }
+}
+function profileFlag(value: unknown): boolean | null {
+  if (value === true || value === 1 || value === "1" || value === "true")
+    return true;
+  if (value === false || value === 0 || value === "0" || value === "false")
+    return false;
+  return null;
+}
+export function accountProfile(raw: unknown) {
+  const root = object(raw),
+    data = object(root.data);
+  const typeOf = (value: unknown) =>
+    value === undefined
+      ? "absent"
+      : value === null
+        ? "null"
+        : Array.isArray(value)
+          ? "array"
+          : typeof value;
+  const diagnostic: ProfileDiagnostic = {
+    reason: "HG_PROFILE_ID_MISSING",
+    dataType: typeOf(root.data),
+    idFieldTypes: Object.fromEntries(
+      identityFields.map((field) => [field, typeOf(data[field])]),
+    ) as ProfileDiagnostic["idFieldTypes"],
+    loggedIn: profileFlag(data.is_login),
+    guest: profileFlag(data.is_guest),
+  };
+  if (typeOf(root.data) !== "object")
+    throw new AccountProfileError({
+      ...diagnostic,
+      reason: "HG_PROFILE_SHAPE",
+    });
+  if (diagnostic.loggedIn === false || diagnostic.guest === true)
+    throw new AccountProfileError({
+      ...diagnostic,
+      reason: "HG_PROFILE_GUEST",
+    });
+  // Mobile profile IDs may be numeric or opaque server-issued strings. Keep the
+  // returned identity; never infer it from device IDs or encrypted UID cookies.
+  const uid = identityFields
+    .map((field) => {
+      const value = data[field];
+      if (typeof value === "number")
+        return Number.isSafeInteger(value) && value > 0 ? String(value) : "";
+      return typeof value === "string" &&
+        /^[A-Za-z0-9#_+./=-]{1,512}$/.test(value) &&
+        !(/^[+-]?\d+$/.test(value) && BigInt(value) <= 0n) &&
+        !["-1", "null", "undefined", "guest", "anonymous"].includes(
+          value.toLowerCase(),
+        )
+        ? value
+        : "";
+    })
+    .find(Boolean);
+  if (!uid) throw new AccountProfileError(diagnostic);
+  return {
+    uid,
+    name: (typeof data.user_name === "string" && data.user_name
+      ? data.user_name
+      : typeof data.name === "string" && data.name
+        ? data.name
+        : "红果用户"
+    ).slice(0, 200),
+  };
+}

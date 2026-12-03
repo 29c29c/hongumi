@@ -470,3 +470,54 @@ test("全站数据库请求租约串行执行，限流后不再请求来源", as
   assert.equal(requests, 2);
   await db.hongguoGate.deleteMany();
 });
+
+test("手机资料仍是游客时不提交新绑定，旧片单保留且诊断仅含字段类型", async () => {
+  const { verifyOfficialAccount } = await import(
+    "../../src/lib/hongguo-account-source"
+  );
+  const previous = await bind();
+  const qr = await startQr(alice);
+  await step();
+  const logs: string[] = [];
+  const original = console.warn;
+  try {
+    console.warn = (...values: unknown[]) => {
+      logs.push(values.join(" "));
+    };
+    await step({
+      ...adapter,
+      verify: async (credentials) =>
+        verifyOfficialAccount(credentials, async () => ({
+          code: 0,
+          data: {
+            user_id: "private-profile-id",
+            user_name: "private-name",
+            sessionid: "private-cookie",
+            is_guest: true,
+          },
+        })),
+    });
+  } finally {
+    console.warn = original;
+  }
+  const failed = await db.hongguoQr.findUniqueOrThrow({
+    where: { id: qr.operationId },
+  });
+  assert.equal(failed.status, "FAILED");
+  assert.match(failed.error || "", /HG_PROFILE_GUEST/);
+  assert.equal(failed.context, "");
+  assert.equal(
+    (await db.hongguoBinding.findUniqueOrThrow({ where: { userId: alice } }))
+      .id,
+    previous.id,
+  );
+  assert.equal(logs.length, 1);
+  assert.ok(logs[0].includes("profile-check"));
+  assert.ok(logs[0].includes('"user_id":"string"'));
+  assert.ok(
+    !/private-profile-id|private-name|private-cookie|private-test-token/.test(
+      logs[0],
+    ),
+  );
+  await unbindHongguo(alice);
+});

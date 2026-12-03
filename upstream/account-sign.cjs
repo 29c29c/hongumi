@@ -6,6 +6,10 @@ const routes = {
     "/reading/user/info/v1/",
     "https://api5-normal-sinfonlinea.fqnovel.com",
   ],
+  profileMobile: [
+    "/reading/user/info/v",
+    "https://api5-normal-sinfonlinea.fqnovel.com",
+  ],
   favorite: [
     "/reading/bookapi/bookshelf/video/info/v1/",
     "https://api5-normal-sinfonlinea.fqnovel.com",

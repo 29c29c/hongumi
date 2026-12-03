@@ -299,3 +299,5 @@ HONGGUO_ACCOUNT_INTERVAL_MS=1000
 新增 API：`POST /api/hongguo/qr/start`、`qr/cancel`、`unbind`、`sync`、`import`、`import/retry`；`GET /api/hongguo/account`、`library`、`qr/{id}`、`jobs/{id}`。写接口执行同源和 JSON 校验，读取按本人归属鉴权且禁止公共缓存。账号 Cookie、token 和授权跳转地址不返回浏览器或写入日志。此功能仅向红果读取账号片单，收藏动作写本站。
 
 真实扫码、账号授权交接及各类列表完整性须在实际服务器用本人账号验收；遇到结构不兼容会明确失败或显示部分完成，不伪装为空片单。协议边界见 [来源说明](upstream/SOURCE.md#红果账号只读同步)。
+
+扫码确认后若身份验证失败，新版会区分 `HG_PROFILE_GUEST`（手机接口仍返回游客）、`HG_PROFILE_ID_MISSING`（未返回可用身份）和 `HG_PROFILE_SHAPE`（资料结构不兼容）。worker 中的 `[hongguo-account] profile-check` 行仅包含固定身份字段的类型、接口版本和登录／游客布尔标志，不含实际 ID、昵称、Cookie、token 或响应正文，可用于提供脱敏排查信息。账号资料兼容修复需同时更新 `hongguo web worker`，无新增数据库迁移。

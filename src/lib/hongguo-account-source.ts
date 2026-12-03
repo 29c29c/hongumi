@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { db } from "./db";
 import {
   AccountError,
+  AccountProfileError,
+  accountProfile,
   object,
   parseAccountJson,
   parseAccountPage,
@@ -430,7 +432,7 @@ async function prepareAccountRequest(payload: Record<string, unknown>) {
 export async function readOfficialAccount(
   credentials: Credentials,
   uid: string,
-  action: "profile" | Category,
+  action: "profile" | "profileMobile" | Category,
   cursor = "0",
   online = true,
 ) {
@@ -444,6 +446,7 @@ export async function readOfficialAccount(
     url = new URL(signed.url);
   const expected: Record<string, string> = {
     profile: "/reading/user/info/v1/",
+    profileMobile: "/reading/user/info/v",
     favorite: "/reading/bookapi/bookshelf/video/info/v1/",
     reservation: "/reading/user/subscribe/list/v0/",
     like: "/reading/ugc/action/mget/v",
@@ -499,24 +502,33 @@ export async function readAccountPage(
     online,
   );
 }
-export async function verifyOfficialAccount(credentials: Credentials) {
-  const j = await readOfficialAccount(credentials, "qr", "profile"),
-    d = object(j.data);
-  const uid = d.biz_user_id || d.user_id_str || d.user_id || d.uid;
-  if (
-    typeof uid !== "string" ||
-    !/^[1-9]\d{0,29}$/.test(uid) ||
-    [false, 0, "0"].includes(d.is_login) ||
-    [true, 1, "1"].includes(d.is_guest)
-  )
-    throw new AccountError(
-      "AUTH",
-      "扫码会话尚不能读取手机红果账号，请重新扫码",
-    );
+export async function verifyOfficialAccount(
+  credentials: Credentials,
+  readProfile: typeof readOfficialAccount = readOfficialAccount,
+  readPage: typeof readAccountPage = readAccountPage,
+) {
+  let profile: ReturnType<typeof accountProfile> | undefined;
+  let rejected: AccountProfileError | undefined;
+  // The QR reference uses /info/v; the general account reader uses /info/v1/.
+  // Permit one fixed-path compatibility read after a successful HTTP/business
+  // response lacks a usable identity. Transport/auth/risk errors stop immediately.
+  for (const endpoint of ["profile", "profileMobile"] as const) {
+    const raw = await readProfile(credentials, "qr", endpoint);
+    try {
+      profile = accountProfile(raw);
+      break;
+    } catch (error) {
+      if (!(error instanceof AccountProfileError)) throw error;
+      error.diagnostic.endpoint = endpoint;
+      rejected = error;
+    }
+  }
+  if (!profile) throw rejected!;
+  const { uid, name } = profile;
   let readable = false;
   for (const category of ["favorite", "reservation", "like"] as const) {
     try {
-      await readAccountPage(credentials, uid, category);
+      await readPage(credentials, uid, category);
       readable = true;
       break;
     } catch (e) {
@@ -534,7 +546,7 @@ export async function verifyOfficialAccount(credentials: Credentials) {
     );
   return {
     uid,
-    name: String(d.user_name || d.name || "红果用户").slice(0, 200),
+    name,
     credentials,
   };
 }

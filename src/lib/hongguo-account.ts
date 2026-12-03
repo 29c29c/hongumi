@@ -7,6 +7,7 @@ import { saveDetail } from "./catalog";
 import {
   categories,
   AccountError,
+  AccountProfileError,
   decryptAccount,
   encryptAccount,
   featureEnabled,
@@ -458,6 +459,14 @@ async function processQr(adapter: AccountAdapter) {
       });
     });
   } catch (e) {
+    if (e instanceof AccountProfileError) {
+      // Constructed from fixed field names, types and guest/login booleans only.
+      // Never log the response, returned identity, device, token or cookies.
+      console.warn(
+        "[hongguo-account] profile-check",
+        JSON.stringify(e.diagnostic),
+      );
+    }
     const retry =
       e instanceof AccountError && e.kind === "NETWORK" && qr.attempts < 2;
     await db.hongguoQr.updateMany({

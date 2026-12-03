@@ -204,3 +204,184 @@ test("设备注册兼容字符串字段与无 *_str 的精确 ID，拒绝零值�
     /拒绝/,
   );
 });
+
+test("账号身份兼容安全数值、长 ID 和不透明字符串，跳过零值占位字段", async () => {
+  const { accountProfile } = await import("../src/lib/hongguo-account-rules");
+  assert.equal(
+    accountProfile({ data: { user_id: 123456789, is_login: true } }).uid,
+    "123456789",
+  );
+  assert.equal(
+    accountProfile(parseAccountJson('{"data":{"user_id":7704293880799185982}}'))
+      .uid,
+    "7704293880799185982",
+  );
+  assert.equal(
+    accountProfile({
+      data: { biz_user_id: "MS4wLjAB#opaque_+/=", user_name: "昵称" },
+    }).uid,
+    "MS4wLjAB#opaque_+/=",
+  );
+  assert.equal(
+    accountProfile({
+      data: { biz_user_id: "0", user_id_str: "7704293880799185982" },
+    }).uid,
+    "7704293880799185982",
+  );
+  assert.equal(
+    accountProfile({ data: { biz_user_id: "", user_id: 12345 } }).uid,
+    "12345",
+  );
+  assert.equal(
+    accountProfile({
+      data: { user_id_str: "exact-opaque", user_id: 7704293880799185982 },
+    }).uid,
+    "exact-opaque",
+  );
+});
+
+test("游客、错误结构和无效身份保持拒绝，脱敏诊断不包含身份、昵称或响应正文", async () => {
+  const { accountProfile, AccountProfileError } = await import(
+    "../src/lib/hongguo-account-rules"
+  );
+  for (const flags of [
+    { is_login: false },
+    { is_login: 0 },
+    { is_login: "0" },
+    { is_login: "false" },
+    { is_guest: true },
+    { is_guest: 1 },
+    { is_guest: "1" },
+    { is_guest: "true" },
+  ])
+    assert.throws(
+      () =>
+        accountProfile({
+          data: {
+            ...flags,
+            user_id_str: "private-user-id",
+            user_name: "private-nickname",
+            sessionid: "private-cookie",
+          },
+        }),
+      (e: unknown) => {
+        assert.ok(e instanceof AccountProfileError);
+        assert.equal(e.diagnostic.reason, "HG_PROFILE_GUEST");
+        const safe = JSON.stringify(e.diagnostic) + e.message;
+        assert.ok(
+          !/private-user-id|private-nickname|private-cookie/.test(safe),
+        );
+        return true;
+      },
+    );
+  for (const id of [
+    0,
+    -1,
+    "0",
+    "000",
+    "-1",
+    "-12345678901234567890",
+    "+0",
+    "guest",
+    "null",
+    null,
+    undefined,
+    "",
+    7704293880799185982,
+    {},
+    [],
+    "id\nheader",
+    "x".repeat(513),
+  ])
+    assert.throws(
+      () => accountProfile({ data: { user_id: id } }),
+      /HG_PROFILE_ID_MISSING/,
+    );
+  for (const data of [null, [], "not-a-profile", undefined])
+    assert.throws(() => accountProfile({ data }), /HG_PROFILE_SHAPE/);
+});
+
+test("账号验证链路接受数值/不透明身份，但必须完成至少一类片单读取", async () => {
+  const { verifyOfficialAccount } = await import(
+    "../src/lib/hongguo-account-source"
+  );
+  const credentials = { cookies: [], token: "fixture-token" };
+  const seen: string[] = [];
+  const account = await verifyOfficialAccount(
+    credentials,
+    async (_c, _uid, action) => {
+      seen.push(action);
+      return {
+        code: 0,
+        data: { biz_user_id: "opaque#id=", user_name: "测试账号" },
+      };
+    },
+    async (_c, uid, category) => {
+      assert.equal(uid, "opaque#id=");
+      seen.push(category);
+      return { items: [], next: null, complete: true, unresolved: 0 };
+    },
+  );
+  assert.equal(account.uid, "opaque#id=");
+  assert.deepEqual(seen, ["profile", "favorite"]);
+  await assert.rejects(
+    () =>
+      verifyOfficialAccount(
+        credentials,
+        async () => ({ code: 0, data: { user_id: 12345 } }),
+        async () => {
+          throw new AccountError("FORMAT", "列表结构未确认");
+        },
+      ),
+    /三类片单均暂不可读/,
+  );
+});
+
+test("账号接口版本兼容只读一次，游客或风险响应不能跳过校验", async () => {
+  const { verifyOfficialAccount } = await import(
+    "../src/lib/hongguo-account-source"
+  );
+  const credentials = { cookies: [], token: "fixture-token" };
+  const seen: string[] = [];
+  let lists = 0;
+  const account = await verifyOfficialAccount(
+    credentials,
+    async (_c, _uid, action) => {
+      seen.push(action);
+      return action === "profile"
+        ? { code: 0, data: { biz_user_id: "0", is_guest: true } }
+        : { code: 0, data: { user_id: "opaque#legacy", is_login: true } };
+    },
+    async () => {
+      lists++;
+      return { items: [], next: null, complete: true, unresolved: 0 };
+    },
+  );
+  assert.equal(account.uid, "opaque#legacy");
+  assert.deepEqual(seen, ["profile", "profileMobile"]);
+  assert.equal(lists, 1);
+  lists = 0;
+  await assert.rejects(
+    () =>
+      verifyOfficialAccount(
+        credentials,
+        async () => ({ code: 0, data: { user_id: 12345, is_login: false } }),
+        async () => {
+          lists++;
+          return { items: [], next: null, complete: true, unresolved: 0 };
+        },
+      ),
+    /HG_PROFILE_GUEST/,
+  );
+  assert.equal(lists, 0);
+  const requests: string[] = [];
+  await assert.rejects(
+    () =>
+      verifyOfficialAccount(credentials, async (_c, _u, a) => {
+        requests.push(a);
+        throw new AccountError("RISK", "需要验证");
+      }),
+    /需要验证/,
+  );
+  assert.deepEqual(requests, ["profile"]);
+});
