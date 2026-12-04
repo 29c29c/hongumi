@@ -1,4 +1,4 @@
-import { archiveCover, coverKey, scheduleCoverArchives } from "../../src/lib/cover-archive";
+import { archiveCover, coverKey, scheduleCoverArchives, queueCover, loadCoverImage } from "../../src/lib/cover-archive";
 import { GET as readCover } from "../../src/app/api/covers/[id]/route";
 import { getTimeline } from "../../src/lib/timeline";
 import { evaluationsHidden, publicEvaluationUser } from "../../src/lib/evaluation-privacy";
@@ -3246,4 +3246,122 @@ test("旧封面批量补存幂等，图片错误不写缓存，已归档封面�
   await archiveCover(id, async () => Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZsWQAAAAASUVORK5CYII=", "base64"));
   await db.$transaction(tx => saveDetail(tx, { sourceId: season.sourceId, title: season.title, cover: "https://cover.example.invalid/replaced.png", summary: "", producer: "", episodeCount: 0, episodes: [], status: "", metadata: {} }, season.seriesId));
   assert.equal((await db.season.findUniqueOrThrow({ where: { id: season.id } })).cover, season.cover);
+});
+
+test("旧 HEIC 失败任务只补试一次，转换后封面接口返回永久缓存 JPEG", async () => {
+  const url = "https://cover.example.invalid/format-repair.heic",
+    id = coverKey(url);
+  await db.season.create({
+    data: {
+      sourceId: "archive-heic-repair",
+      title: "HEIC 补存",
+      cover: url,
+      series: { create: { title: "HEIC 补存", normalizedTitle: "HEIC 补存" } },
+    },
+  });
+  await db.$transaction((tx) => queueCover(tx, url));
+  await db.catalogJob.update({
+    where: { key: `cover:${id}` },
+    data: { status: "FAILED", attempts: 3, error: "封面不是支持的图片格式" },
+  });
+  await scheduleCoverArchives();
+  await scheduleCoverArchives();
+  const key = `cover-format-v2:${id}`;
+  assert.equal(await db.catalogJob.count({ where: { key } }), 1);
+  // Even a failed repair must not create an endless cycle of new jobs.
+  await db.catalogJob.update({
+    where: { key },
+    data: { status: "FAILED", attempts: 3 },
+  });
+  await scheduleCoverArchives();
+  assert.equal(await db.catalogJob.count({ where: { sourceId: id } }), 2);
+  const heic = await readFile(
+    new URL("../fixtures/cover.heic", import.meta.url),
+  );
+  const asset = await archiveCover(id, async () => heic);
+  assert.equal(asset.mime, "image/jpeg");
+  const response = await readCover(new Request("http://test"), {
+    params: Promise.resolve({ id }),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "image/jpeg");
+  assert.match(response.headers.get("cache-control")!, /immutable/);
+  assert.deepEqual(
+    Buffer.from(await response.arrayBuffer()),
+    Buffer.from(asset.bytes!),
+  );
+  await archiveCover(id, async () => {
+    throw new Error("expired");
+  });
+});
+
+test("失效签名只按同一来源 ID 更新封面，不使用同名作品，不因限流重试搜索", async () => {
+  const url = "https://cover.example.invalid/expired.heic",
+    fresh = "https://cover.example.invalid/fresh.jpg",
+    sourceId = "9912167247230078014";
+  await db.season.create({
+    data: {
+      sourceId,
+      title: "同名作品",
+      cover: url,
+      series: { create: { title: "签名更新", normalizedTitle: "签名更新" } },
+    },
+  });
+  const expired = new Error("封面下载失败 HTTP 403"),
+    requests: string[] = [];
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZsWQAAAAASUVORK5CYII=",
+    "base64",
+  );
+  const load = async (u: string) => {
+    requests.push(u);
+    if (u === url) throw expired;
+    return png;
+  };
+  const match = {
+    sourceId,
+    title: "同名作品",
+    cover: fresh,
+    episodeCount: 1,
+    summary: "",
+    producer: "",
+  };
+  const search = async () => ({
+    items: [
+      {
+        ...match,
+        sourceId: "9912167247230078015",
+        cover: "https://cover.example.invalid/wrong.jpg",
+      },
+      match,
+    ],
+    hasMore: false,
+    nextOffset: 10,
+  });
+  assert.deepEqual(await loadCoverImage(url, load, search), png);
+  assert.deepEqual(requests, [url, fresh]);
+  requests.length = 0;
+  await assert.rejects(
+    () =>
+      loadCoverImage(url, load, async () => ({
+        items: [{ ...match, sourceId: "9912167247230078015" }],
+        hasMore: false,
+        nextOffset: 10,
+      })),
+    expired,
+  );
+  assert.deepEqual(requests, [url]);
+  await assert.rejects(
+    () =>
+      loadCoverImage(
+        url,
+        async () => {
+          throw new Error("封面下载失败 HTTP 429");
+        },
+        async () => {
+          assert.fail("限流不能触发搜索");
+        },
+      ),
+    /429/,
+  );
 });

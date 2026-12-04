@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import type { HongguoJob } from "@prisma/client";
 import { db, type Tx } from "./db";
+import { coverKey, coverUrl } from "./cover-archive";
 import { detailSource, SourceReadError } from "./upstream";
 import { importFailure } from "./hongguo-import-errors";
 import { saveDetail } from "./catalog";
@@ -332,6 +333,16 @@ export async function hongguoLibrary(
       select: { sourceId: true },
     }),
   ]);
+  // Resolve public catalogue assets in one query; private unimported member
+  // images must not create public archive rows.
+  const archived = new Set(
+    (
+      await db.coverAsset.findMany({
+        where: { id: { in: seasons.map((s) => coverKey(s.cover)) } },
+        select: { id: true },
+      })
+    ).map((a) => a.id),
+  );
   return {
     total: count.total,
     page,
@@ -345,7 +356,10 @@ export async function hongguoLibrary(
         sourceId,
         title: season?.title || member.title,
         summary: season?.summary || member.summary,
-        cover: season?.cover || member.cover,
+        cover:
+          season?.cover && archived.has(coverKey(season.cover))
+            ? coverUrl(season.cover)
+            : season?.cover || member.cover,
         episodeCount: season?.episodeCount || member.episodeCount,
         online: group.some((m) => m.online),
         categories: group.map((m) => m.category as Category),

@@ -4,7 +4,7 @@
 
 ## 运行
 
-安装 Node.js 22 或以上版本，无须安装 npm 依赖。在本目录双击 `start.bat`（Windows），或执行 `sh start.sh`（macOS/Linux）；也可执行 `npm start`。
+安装 Node.js 22 或以上版本，无须安装 npm 依赖。在本目录双击 `start.command`（macOS）或 `start.bat`（Windows）；macOS 会自动查找 PATH、Homebrew、nvm、Volta 中符合版本的 Node，并在服务就绪后打开浏览器。也可执行 `sh start.sh`（macOS/Linux）或 `npm start`。
 
 终端显示地址后打开 **http://127.0.0.1:49621**。填写你部署的 hongumi 网站根地址、登录邮箱和密码，登录后自动读取本人全部短剧收藏，包括私密收藏。远程网站须使用 HTTPS，本机开发可使用 `http://localhost:3000`。使用 Ctrl+C 停止。
 

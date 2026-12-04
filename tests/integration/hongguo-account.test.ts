@@ -3,6 +3,7 @@ import { before, after, test } from "node:test";
 import assert from "node:assert/strict";
 import { NextRequest } from "next/server";
 import { db } from "../../src/lib/db";
+import { coverKey, coverUrl, queueCover } from "../../src/lib/cover-archive";
 import { newSession, SESSION_COOKIE } from "../../src/lib/auth";
 import {
   AccountError,
@@ -312,6 +313,37 @@ test("批量收录后台导入完整分集，不创建个人收藏或季度发�
     0,
   );
   assert.equal((await hongguoLibrary(alice, { catalogued: "yes" })).total, 1);
+  const cover = "https://cover.example.invalid/hongguo-library.jpg";
+  await db.season.update({ where: { id: season.id }, data: { cover } });
+  await db.$transaction((tx) => queueCover(tx, cover));
+  const library = await hongguoLibrary(alice, { catalogued: "yes" });
+  assert.equal(library.rows[0].cover, coverUrl(cover));
+  // An unimported private library cover does not create a public archive.
+  const privateCover = "https://cover.example.invalid/private-library.jpg";
+  const binding = await db.hongguoBinding.findUniqueOrThrow({
+    where: { userId: alice },
+  });
+  await db.hongguoMember.create({
+    data: {
+      bindingId: binding.id,
+      sourceId: "9912167247230078016",
+      category: "like",
+      title: "私有片单封面",
+      cover: privateCover,
+    },
+  });
+  assert.equal(
+    (await hongguoLibrary(alice, { catalogued: "no", q: "私有片单封面" }))
+      .rows[0].cover,
+    privateCover,
+  );
+  assert.equal(
+    await db.coverAsset.count({ where: { id: coverKey(privateCover) } }),
+    0,
+  );
+  await db.hongguoMember.deleteMany({
+    where: { bindingId: binding.id, sourceId: "9912167247230078016" },
+  });
 });
 test("待上线与管理员屏蔽不能绕过收录，风险响应暂停同步", async () => {
   await sync({
