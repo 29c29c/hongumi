@@ -256,7 +256,7 @@ test("待收录保存红果分页顺序，合并去重后分页，完整重同�
         ...(await hongguoLibrary(alice, descending)).rows,
         ...(await hongguoLibrary(alice, { ...descending, page: "2" })).rows,
       ].map((r) => r.sourceId),
-      [...reversed, liked, unreleased, reserved],
+      [unreleased, reserved, liked, ...reversed],
     );
     assert.deepEqual(
       (
@@ -392,10 +392,10 @@ test("待收录保存红果分页顺序，合并去重后分页，完整重同�
         await hongguoLibrary(alice, {
           ...descending,
           category: "favorite",
-          page: "2",
+          page: "1",
         })
       ).rows
-        .slice(-1)
+        .slice(0, 1)
         .map((r) => r.sourceId),
       [added],
     );
@@ -937,6 +937,150 @@ test("本站收藏筛选按本人全部状态与私密收藏判断，分类去�
     where: { id: { in: series.map((s) => s.seriesId) } },
   });
   await unbindHongguo(alice);
+});
+
+test("明确下架只标记该条目，后续正常作品继续收录，旧整批 502 提示清除", async () => {
+  const { SourceReadError } = await import("../../src/lib/upstream");
+  const candidates = ["9912047700000000011", "9912047700000000012"];
+  await bind();
+  try {
+    await sync({
+      ...adapter,
+      page: async () => ({
+        items: candidates.map((id) => ({
+          ...item(id),
+          title: `下架跳过验证 ${id}`,
+        })),
+        next: null,
+        complete: true,
+        unresolved: 0,
+      }),
+    });
+    const members = (
+      await hongguoLibrary(alice, { catalogued: "no", q: "下架跳过验证" })
+    ).rows;
+    const { jobId } = await requestHongguoImport(
+      alice,
+      members.map((m) => m.id),
+    );
+    const items = await db.hongguoImportItem.findMany({
+      where: { jobId },
+      orderBy: { id: "asc" },
+    });
+    const [gone, available] = items;
+    await db.hongguoJob.update({
+      where: { id: jobId },
+      data: { error: "旧 HTTP 502", attempts: 1 },
+    });
+    const reads: string[] = [];
+    const importing: AccountAdapter = {
+      ...adapter,
+      detail: async (sourceId) => {
+        reads.push(sourceId);
+        if (sourceId === gone.sourceId)
+          throw new SourceReadError(
+            "UNAVAILABLE",
+            "untrusted raw message",
+            502,
+          );
+        return adapter.detail(sourceId, { skipIdentity: true });
+      },
+    };
+    await step(importing);
+    const afterGone = await db.hongguoJob.findUniqueOrThrow({
+      where: { id: jobId },
+    });
+    assert.equal(afterGone.status, "PENDING");
+    assert.equal(afterGone.error, null);
+    assert.equal(afterGone.attempts, 0);
+    const unavailable = await db.hongguoImportItem.findUniqueOrThrow({
+      where: { id: gone.id },
+    });
+    assert.equal(unavailable.status, "UNAVAILABLE");
+    assert.match(unavailable.error!, /已下架，无法收录/);
+    assert.ok(!unavailable.error!.includes("untrusted"));
+    await drain(importing);
+    assert.deepEqual(reads, [gone.sourceId, available.sourceId]);
+    assert.equal(
+      (
+        await db.hongguoImportItem.findUniqueOrThrow({
+          where: { id: available.id },
+        })
+      ).status,
+      "DONE",
+    );
+    assert.equal(
+      (await db.hongguoJob.findUniqueOrThrow({ where: { id: jobId } })).status,
+      "PARTIAL",
+    );
+    assert.equal(
+      await db.season.count({ where: { sourceId: gone.sourceId } }),
+      0,
+    );
+    const saved = await db.season.findUniqueOrThrow({
+      where: { sourceId: available.sourceId },
+    });
+    assert.equal(await db.episode.count({ where: { seasonId: saved.id } }), 1);
+    assert.equal(
+      await db.collection.count({ where: { seasonId: saved.id } }),
+      0,
+    );
+  } finally {
+    await unbindHongguo(alice);
+    await db.season.deleteMany({ where: { sourceId: { in: candidates } } });
+  }
+});
+
+test("收录遇到限流或风控仍暂停整批，不能跳过该项继续打请求", async () => {
+  const { SourceReadError } = await import("../../src/lib/upstream");
+  for (const failure of [
+    new SourceReadError("RATE", "safe rate", 502),
+    new AccountError("RISK", "需要验证"),
+  ]) {
+    await bind();
+    try {
+      // sid may already exist in the shared test catalogue, so use a fresh member.
+      const b = await db.hongguoBinding.findUniqueOrThrow({
+        where: { userId: alice },
+      });
+      const m = await db.hongguoMember.create({
+        data: {
+          bindingId: b.id,
+          sourceId: "9912047700000000099",
+          category: "favorite",
+          title: "风险收录验证",
+        },
+      });
+      const { jobId } = await requestHongguoImport(alice, [m.id]);
+      let calls = 0;
+      await step({
+        ...adapter,
+        detail: async () => {
+          calls++;
+          throw failure;
+        },
+      });
+      assert.equal(calls, 1);
+      assert.equal(
+        (await db.hongguoJob.findUniqueOrThrow({ where: { id: jobId } }))
+          .status,
+        "PAUSED",
+      );
+      assert.equal(
+        (await db.hongguoImportItem.findFirstOrThrow({ where: { jobId } }))
+          .status,
+        "PENDING",
+      );
+      await step({
+        ...adapter,
+        detail: async () => {
+          assert.fail("暂停后不能自动继续请求");
+        },
+      });
+    } finally {
+      await unbindHongguo(alice);
+    }
+  }
 });
 
 test("元数据服务 502 保留未处理项并退避，不把整批盲目标为分集失败", async () => {

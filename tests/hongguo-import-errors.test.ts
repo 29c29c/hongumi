@@ -42,6 +42,7 @@ test("数据服务的分集完整性与限流诊断跨 HTTP 边界保留，原�
     for (const [safe, code] of [
       [{ metadata_error: "INCOMPLETE" }, "INCOMPLETE"],
       [{ metadata_error: "MISMATCH" }, "MISMATCH"],
+      [{ metadata_error: "UNAVAILABLE" }, "UNAVAILABLE"],
       [{ known_risk_code: true }, "RATE"],
       [{}, "HTTP"],
     ] as const) {

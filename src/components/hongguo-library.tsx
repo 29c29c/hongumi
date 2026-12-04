@@ -16,6 +16,7 @@ const states: Record<string, string> = {
   FAILED: "失败",
   PAUSED: "已暂停",
   EXISTS: "已收录",
+  UNAVAILABLE: "已下架，无法收录",
   CREATING: "正在申请二维码",
   WAITING: "等待扫码",
   SCANNED: "已扫码，请在手机确认",
@@ -467,7 +468,7 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
             </button>
           ))}
           <span className="muted">
-            正序保留红果顺序，倒序反向排列；“全部”保持收藏、爱心、预约的分类次序。
+            正序保留红果顺序；倒序将整个筛选结果反向排列后再分页。
           </span>
         </div>
       ) : null}
@@ -477,7 +478,7 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
             ? "点击“同步片单”后，即可按红果片单顺序排列。"
             : order === "desc"
               ? category === "all"
-                ? "按收藏、爱心、预约合并去重，各分类按红果顺序反向排列。"
+                ? "按正序合并去重后的完整列表倒序排列，从原列表末尾开始展示。"
                 : "按最近一次完整同步的红果片单顺序反向排列。"
               : category === "all"
                 ? "按收藏、爱心、预约合并去重，各分类保留最近一次完整同步的红果顺序。"
@@ -637,7 +638,7 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
           ))
         )}
       </div>
-      <nav className="pagination" aria-label="红果片单分页">
+      <nav className="pagination hg-pagination" aria-label="红果片单分页">
         <button
           disabled={library.page <= 1 || loading}
           onClick={() => setPage(library.page - 1)}
@@ -653,6 +654,39 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
         >
           下一页
         </button>
+        <form
+          className="hg-page-jump"
+          key={`${catalogued}:${category}:${collected}:${order}:${search}:${library.page}:${library.pages}`}
+          onSubmit={(event) => {
+            event.preventDefault();
+            const target = Number(
+              new FormData(event.currentTarget).get("page"),
+            );
+            if (
+              Number.isInteger(target) &&
+              target >= 1 &&
+              target <= library.pages
+            )
+              setPage(target);
+          }}
+        >
+          <label>
+            跳至
+            <input
+              name="page"
+              aria-label="跳转页码"
+              type="number"
+              min={1}
+              max={library.pages}
+              step={1}
+              required
+              defaultValue={library.page}
+              disabled={loading}
+            />
+            页
+          </label>
+          <button disabled={loading}>跳转</button>
+        </form>
       </nav>
       {account?.jobs.some((j) => j.kind === "IMPORT") ? (
         <section className="section">
@@ -672,7 +706,9 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
                 {j.items.map((i) => (
                   <p key={i.id}>
                     {i.title} · {states[i.status]}{" "}
-                    {i.error ? <span className="error">{i.error}</span> : null}{" "}
+                    {i.error && i.status !== "UNAVAILABLE" ? (
+                      <span className="error">{i.error}</span>
+                    ) : null}{" "}
                     {i.seasonId ? (
                       <Link href={`/subject/${i.seasonId}`}>查看条目</Link>
                     ) : null}

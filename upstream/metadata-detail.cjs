@@ -88,6 +88,10 @@ async function request(sid) {
     ),
   );
   Safeguards.checkResponse(raw);
+  // Verified public metadata response: HTTP 200, code 101001, "该剧集已下架".
+  // Keep risk/auth checks above this classification; unknown errors still fail.
+  if (Number(raw.code) === 101001)
+    throw invalid("UNAVAILABLE", "已下架，无法收录");
   if (Number(raw.code) !== 0) throw new Error("公开资料接口业务拒绝");
   const vd = raw.data && raw.data.video_data;
   if (

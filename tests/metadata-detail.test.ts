@@ -3,7 +3,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 const sid = "7694138516845890585";
-function setup(override: Record<string, unknown> = {}, status = 200) {
+function setup(
+  override: Record<string, unknown> = {},
+  status = 200,
+  response?: Record<string, unknown>,
+  checkResponse = (_raw: unknown) => {},
+) {
   let calls = 0,
     devices = 0;
   const module = { exports: {} as { read: (id: string) => Promise<any> } };
@@ -55,7 +60,7 @@ function setup(override: Record<string, unknown> = {}, status = 200) {
             ApiError: Error,
             RiskControlError: Risk,
             AuthExpiredError: Error,
-            checkResponse: () => {},
+            checkResponse,
           };
         if (path === "../util/http")
           return {
@@ -78,10 +83,12 @@ function setup(override: Record<string, unknown> = {}, status = 200) {
               return {
                 status,
                 text: () =>
-                  JSON.stringify({
-                    code: 0,
-                    data: { video_data: video },
-                  }).replace(
+                  JSON.stringify(
+                    response || {
+                      code: 0,
+                      data: { video_data: video },
+                    },
+                  ).replace(
                     '"vid":"7694138516845890601"',
                     '"vid":7694138516845890601',
                   ),
@@ -147,4 +154,33 @@ test("公开资料限流立即拒绝，不能轮换身份或自动多打请求",
     /Invalid source ID/,
   );
   assert.deepEqual(adapter.counts(), { calls: 1, devices: 1 });
+});
+
+test("明确的下架码 101001 输出 UNAVAILABLE，未知业务码和网络错误不伪装下架", async () => {
+  const gone = setup({}, 200, { code: 101001, message: "该剧集已下架" });
+  await assert.rejects(
+    () => gone.read(sid),
+    (error: any) =>
+      error.safeResponse?.metadata_error === "UNAVAILABLE" &&
+      error.message === "已下架，无法收录",
+  );
+  assert.deepEqual(gone.counts(), { calls: 1, devices: 1 });
+  await assert.rejects(
+    () => setup({}, 200, { code: 99999, message: "unknown" }).read(sid),
+    (error: any) =>
+      !error.safeResponse?.metadata_error && /业务拒绝/.test(error.message),
+  );
+  await assert.rejects(
+    () => setup({}, 502).read(sid),
+    (error: any) =>
+      !error.safeResponse?.metadata_error && /HTTP 502/.test(error.message),
+  );
+  const risk = new Error("风险响应优先");
+  await assert.rejects(
+    () =>
+      setup({}, 200, { code: 101001 }, () => {
+        throw risk;
+      }).read(sid),
+    (error) => error === risk,
+  );
 });

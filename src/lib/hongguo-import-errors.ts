@@ -17,7 +17,7 @@ export function importFailure(error: unknown, phase: "detail" | "save") {
       FORMAT: "来源资料或分集格式不兼容",
       INCOMPLETE: "来源分集不完整或编号重复，未创建条目",
       MISMATCH: "来源返回的作品 ID 不一致，未创建条目",
-      UNAVAILABLE: "来源作品已下架或失效，未创建条目",
+      UNAVAILABLE: "已下架，无法收录",
     };
     message = texts[error.code];
   } else if (error && typeof error === "object") {

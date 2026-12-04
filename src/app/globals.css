@@ -2260,6 +2260,9 @@ p {
 /* Private imported account library; follows the existing compact catalogue. */
 .hg-account { margin: 22px 0; padding: 20px; border: 1px solid var(--line, #e7e2e4); border-radius: 10px; }
 .hg-tools { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 12px 0; }
+.hg-page-jump, .hg-page-jump label { display: flex; align-items: center; gap: 8px; }
+.hg-page-jump input { width: 76px; padding: 6px 8px; }
+.hg-pagination { flex-wrap: wrap; align-items: center; }
 .hg-sync-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 20px 0; }
 .hg-sync-grid > div { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .hg-sync-grid small { overflow-wrap: anywhere; }

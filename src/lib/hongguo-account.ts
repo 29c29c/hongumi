@@ -310,6 +310,8 @@ export async function hongguoLibrary(
   // category snapshot order, choosing one occurrence before SQL pagination.
   const categoryOrder = Prisma.sql`CASE m.category WHEN 'favorite' THEN 0 WHEN 'like' THEN 1 ELSE 2 END`;
   const direction = input.order === "desc" ? Prisma.sql`DESC` : Prisma.sql`ASC`;
+  const nullOrder =
+    input.order === "desc" ? Prisma.sql`NULLS FIRST` : Prisma.sql`NULLS LAST`;
   const ids = catalogued
     ? await db.$queryRaw<
         { sourceId: string }[]
@@ -321,7 +323,7 @@ export async function hongguoLibrary(
         WHERE ${condition}
         ORDER BY m."sourceId", ${categoryOrder}, m."sourcePosition" ASC NULLS LAST
       ) SELECT "sourceId" FROM ordered
-      ORDER BY priority, "sourcePosition" ${direction} NULLS LAST, "sourceId"
+      ORDER BY priority ${direction}, "sourcePosition" ${direction} ${nullOrder}, "sourceId" ${direction}
       LIMIT 20 OFFSET ${(page - 1) * 20}`;
   const sourceIds = ids.map((i) => i.sourceId);
   const [members, seasons, blocks] = await Promise.all([
@@ -693,12 +695,13 @@ async function importItem(job: HongguoJob, adapter: AccountAdapter) {
   });
   if (!item) {
     const failures = await db.hongguoImportItem.count({
-      where: { jobId: job.id, status: "FAILED" },
+      where: { jobId: job.id, status: { in: ["FAILED", "UNAVAILABLE"] } },
     });
     await db.hongguoJob.updateMany({
       where: { id: job.id, lease: job.lease },
       data: {
         status: failures ? "PARTIAL" : "DONE",
+        error: null,
         lease: null,
         lockedUntil: null,
       },
@@ -761,6 +764,7 @@ async function importItem(job: HongguoJob, adapter: AccountAdapter) {
             lease: null,
             lockedUntil: null,
             attempts: 0,
+            error: null,
             availableAt: new Date(Date.now() + 1000),
           },
         });
@@ -801,7 +805,10 @@ async function importItem(job: HongguoJob, adapter: AccountAdapter) {
       await tx.hongguoImportItem.update({
         where: { id: item.id },
         data: {
-          status: "FAILED",
+          status:
+            e instanceof SourceReadError && e.code === "UNAVAILABLE"
+              ? "UNAVAILABLE"
+              : "FAILED",
           error: failure.message,
         },
       });
@@ -809,6 +816,8 @@ async function importItem(job: HongguoJob, adapter: AccountAdapter) {
         where: { id: job.id },
         data: {
           status: "PENDING",
+          error: null,
+          attempts: 0,
           lease: null,
           lockedUntil: null,
           availableAt: new Date(Date.now() + 1000),
