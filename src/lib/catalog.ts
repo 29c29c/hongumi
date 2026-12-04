@@ -1,3 +1,4 @@
+import { QuarterPausedError } from "./quarter-control";
 import { archivedCover } from "./cover-archive";
 import { preserveMetadata } from "./preserve";
 import { assertNotBlocked } from "./catalog-management";
@@ -228,6 +229,7 @@ export async function importSeason(
     }
     return season;
   } catch (e) {
+    if (e instanceof QuarterPausedError) throw e;
     await db.season.updateMany({
       where: { sourceId },
       data: { syncError: e instanceof Error ? e.message : "同步失败" },
@@ -449,6 +451,7 @@ export async function discoverSeries(seriesId: string) {
     );
     return [first.sourceId, ...candidates.map((c) => c.sourceId)];
   } catch (e) {
+    if (e instanceof QuarterPausedError) throw e;
     await db.series.update({
       where: { id: seriesId },
       data: { syncError: e instanceof Error ? e.message : "检查失败" },

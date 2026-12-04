@@ -1,3 +1,5 @@
+import { scanQuarterRepairs, applyQuarterRepair, ignoreQuarterRepair, undoQuarterRepair } from "./quarter-repair";
+import { setQuarterPaused } from "./quarter-control";
 import { normalize } from "./rules";
 import { autoSubscribeCollection, saveAutoSubscribe } from "./auto-subscribe";
 import { setCollectionStatus } from "./collection-status";
@@ -230,6 +232,29 @@ export async function execute(
     return executeNovel(command, data, user);
   if (command.startsWith("admin.")) {
     if (user.role !== "ADMIN") throw new Error("需要管理员权限");
+    if (command === "admin.quarter.scan") return scanQuarterRepairs();
+    if (command === "admin.quarter.control") return setQuarterPaused(z.enum(["true", "false"]).parse(String(data.paused)) === "true");
+    if (command === "admin.quarter.ignore") return ignoreQuarterRepair(id.parse(data.id));
+    if (command === "admin.quarter.undo") return undoQuarterRepair(user.id, id.parse(data.id));
+    if (command === "admin.quarter.apply") {
+      const items = z.array(z.object({ id, number: z.coerce.number().int().min(1).max(99) })).min(1).max(99).parse(typeof data.items === "string" ? JSON.parse(data.items) : data.items);
+      return applyQuarterRepair(user.id, id.parse(data.id), id.parse(data.targetId), items);
+    }
+    if (command === "admin.quarter.bulk") {
+      const ids = z.array(id).min(1).max(50).parse(typeof data.ids === "string" ? JSON.parse(data.ids) : data.ids);
+      let count = 0; const failures: string[] = [];
+      const { proposedNumber } = await import("./quarter-repair-rules");
+      for (const repairId of [...new Set(ids)]) {
+        try {
+          const repair = await db.quarterRepair.findUniqueOrThrow({ where: { id: repairId } });
+          if (repair.level !== "HIGH") throw new Error("仅高可信建议支持批量应用");
+          const evidence = repair.evidence as unknown as import("./quarter-repair-rules").RepairEvidence;
+          await applyQuarterRepair(user.id, repair.id, repair.targetId, evidence.series.flatMap(s => s.seasons).map(s => ({ id: s.id, number: proposedNumber(s) })));
+          count++;
+        } catch (e) { failures.push(`${repairId}：${publicError(e)}`); }
+      }
+      return { message: `已关联 ${count} 组；失败 ${failures.length} 组。${failures.join("；")}` };
+    }
     if (command === "admin.candidates.bulk") {
       const items = batchItems.parse(data.items);
       const decision = z.enum(["reject", "approve"]).parse(data.decision);

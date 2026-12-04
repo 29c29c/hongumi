@@ -1,3 +1,4 @@
+import { quarterControl, quarterKinds, QuarterPausedError, withQuarterTask } from "./quarter-control";
 import { featureEnabled } from "./hongguo-account-rules";
 import { archiveCover, archivedCover } from "./cover-archive";
 import { evaluationsHidden, redactEvaluation } from "./evaluation-privacy";
@@ -234,11 +235,13 @@ export async function processCatalogJobs(limit = 3) {
   // Lease and completion token prevent overlapping workers from completing each other's job.
   for (let i = 0; i < limit; i++) {
     const token = randomUUID();
+    const paused = (await quarterControl()).paused;
     const claimed = await db.$transaction(async (tx) => {
       const rows = await tx.$queryRaw<
         { id: string }[]
       >`SELECT id FROM "CatalogJob" WHERE
-        (status = 'PENDING' AND "availableAt" <= NOW()) OR (status LIKE 'RUNNING:%' AND "lockedUntil" < NOW())
+        ((status = 'PENDING' AND "availableAt" <= NOW()) OR (status LIKE 'RUNNING:%' AND "lockedUntil" < NOW()))
+        AND (NOT ${paused} OR kind NOT IN ('season-sync', 'season-discovery'))
         ORDER BY "createdAt" LIMIT 1 FOR UPDATE SKIP LOCKED`;
       if (!rows[0]) return null;
       return tx.catalogJob.update({
@@ -252,17 +255,25 @@ export async function processCatalogJobs(limit = 3) {
     });
     if (!claimed) break;
     try {
+      const execute = async () => {
       if (featureEnabled()) {
         // Account imports enqueue original/novel follow-ups here. Share the account
         // request budget instead of running a second independent metadata queue.
         const { pacedAccount } = await import("./hongguo-account-source");
         await pacedAccount("catalog", () => runJob(claimed));
       } else await runJob(claimed);
+      };
+      if (quarterKinds.includes(claimed.kind)) await withQuarterTask({ queue: "catalog", id: claimed.id, token: `RUNNING:${token}` }, execute);
+      else await execute();
       await db.catalogJob.updateMany({
         where: { id: claimed.id, status: `RUNNING:${token}` },
         data: { status: "DONE", lockedUntil: null, error: null },
       });
     } catch (e) {
+      if (e instanceof QuarterPausedError) {
+        await db.catalogJob.updateMany({ where: { id: claimed.id, status: `RUNNING:${token}` }, data: { status: "PENDING", lockedUntil: null, attempts: { decrement: 1 }, phase: "暂停，等待继续" } });
+        continue;
+      }
       const error = e instanceof Error ? e.message : "同步失败";
       await db.catalogJob.updateMany({
         where: { id: claimed.id, status: `RUNNING:${token}` },

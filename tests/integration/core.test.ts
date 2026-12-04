@@ -160,6 +160,7 @@ before(async () => {
   await db.$executeRawUnsafe(
     'TRUNCATE "CoverAsset", "CatalogBlock", "CatalogJob", "Novel", "User", "Invitation", "Series", "Season", "Episode", "Collection", "Progress", "Review", "Subscription", "SeasonCandidate", "Notification", "MailJob", "Session", "AuthToken", "RateLimit", "JobRun" CASCADE',
   );
+  await db.quarterControl.upsert({ where: { id: "global" }, create: { id: "global", paused: false }, update: { paused: false } });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   process.env.HONGGUO_URL = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   process.env.HONGGUO_WEB_URL = process.env.HONGGUO_URL;
@@ -3503,4 +3504,155 @@ test("失效签名只按同一来源 ID 更新封面，不使用同名作品，�
       ),
     /429/,
   );
+});
+
+test("本地季度扫描、关联、撤销只读本地图片并保留个人记录", async () => {
+  const { scanQuarterRepairs, applyQuarterRepair, undoQuarterRepair, ignoreQuarterRepair } = await import("../../src/lib/quarter-repair");
+  const { proposedNumber } = await import("../../src/lib/quarter-repair-rules");
+  const title = "本地补救无上游测试";
+  const one = await db.series.create({data:{title,normalizedTitle:title,producer:"本地制作"}});
+  const two = await db.series.create({data:{title,normalizedTitle:title,producer:"本地制作"}});
+  const s1 = await db.season.create({data:{sourceId:"local-repair-one",title,producer:"本地制作",seriesId:one.id}});
+  const s2 = await db.season.create({data:{sourceId:"local-repair-two",title:`${title}第二季`,producer:"本地制作",seriesId:two.id}});
+  const ep = await db.episode.create({data:{seasonId:s2.id,sourceId:"local-repair-ep",number:1}});
+  const progress = await db.progress.create({data:{userId:a.id,episodeId:ep.id,watched:true}});
+  const collection = await db.collection.create({data:{userId:a.id,seasonId:s2.id,rating:8,comment:"保留"}});
+  await db.subscription.create({data:{userId:a.id,seriesId:two.id,baselineIds:[s2.sourceId]}});
+  const beforeNotices = await db.notification.count();
+  const calls = sourceCalls.length;
+  await scanQuarterRepairs();
+  const repair = await db.quarterRepair.findFirstOrThrow({where:{seriesIds:{has:one.id},status:"PENDING"}});
+  assert.equal(repair.level,"HIGH");
+  const e=repair.evidence as unknown as import("../../src/lib/quarter-repair-rules").RepairEvidence;
+  const repairItems=e.series.flatMap(s=>s.seasons).map(s=>({id:s.id,number:proposedNumber(s)}));
+  const concurrent=await Promise.allSettled([applyQuarterRepair(admin.id,repair.id,one.id,repairItems),applyQuarterRepair(admin.id,repair.id,one.id,repairItems)]);
+  assert.equal(concurrent.filter(r=>r.status==="fulfilled").length,1);
+  assert.equal(concurrent.filter(r=>r.status==="rejected").length,1);
+  assert.equal((await db.season.findUniqueOrThrow({where:{id:s2.id}})).seriesId,one.id);
+  assert.equal((await db.series.findUniqueOrThrow({where:{id:two.id}})).mergedIntoId,one.id);
+  assert.ok((await db.subscription.findUniqueOrThrow({where:{userId_seriesId:{userId:a.id,seriesId:one.id}}})).baselineIds.includes(s1.sourceId));
+  assert.equal((await db.collection.findUniqueOrThrow({where:{id:collection.id}})).rating,8);
+  assert.ok(await db.progress.findUnique({where:{id:progress.id}}));
+  assert.equal(await db.notification.count(),beforeNotices);
+  assert.equal(sourceCalls.length,calls);
+  await assert.rejects(()=>applyQuarterRepair(admin.id,repair.id,one.id,[{id:s2.id,number:2}]),/已处理/);
+  const log=await db.quarterRepairLog.findFirstOrThrow({where:{repairId:repair.id}});
+  await undoQuarterRepair(admin.id,log.id);
+  assert.equal((await db.season.findUniqueOrThrow({where:{id:s2.id}})).seriesId,two.id);
+  assert.equal((await db.series.findUniqueOrThrow({where:{id:two.id}})).mergedIntoId,null);
+  assert.ok(await db.subscription.findUnique({where:{userId_seriesId:{userId:a.id,seriesId:two.id}}}));
+  assert.equal(sourceCalls.length,calls);
+  await scanQuarterRepairs();
+  await ignoreQuarterRepair(repair.id);
+  await scanQuarterRepairs();
+  assert.equal((await db.quarterRepair.findUniqueOrThrow({where:{id:repair.id}})).status,"IGNORED");
+  const key=coverKey("https://example.invalid/local-only.jpg");
+  await db.coverAsset.create({data:{id:key,sourceUrl:"https://example.invalid/local-only.jpg"}});
+  const res=await readCover(new Request(`http://test/api/covers/${key}?local=1`),{params:Promise.resolve({id:key})});
+  assert.equal(res.status,404); assert.equal(res.headers.get("location"),null);
+  await db.series.deleteMany({where:{id:{in:[one.id,two.id]}}});
+});
+
+test("本地季度建议过期、撤销数据变化和非管理员操作受到保护", async () => {
+  const {scanQuarterRepairs,applyQuarterRepair,undoQuarterRepair}=await import("../../src/lib/quarter-repair");
+  const title="修复过期保护测试";
+  const x=await db.series.create({data:{title,normalizedTitle:title,producer:"甲"}}), y=await db.series.create({data:{title,normalizedTitle:title,producer:"甲"}});
+  await db.season.create({data:{sourceId:"repair-stale-one",title,producer:"甲",seriesId:x.id}});
+  const s=await db.season.create({data:{sourceId:"repair-stale-two",title:`${title}第二季`,producer:"甲",seriesId:y.id}});
+  await scanQuarterRepairs();
+  const r=await db.quarterRepair.findFirstOrThrow({where:{seriesIds:{has:x.id},status:"PENDING"}});
+  await db.season.update({where:{id:s.id},data:{producer:"乙"}});
+  await assert.rejects(()=>applyQuarterRepair(admin.id,r.id,x.id,[{id:s.id,number:2}]),/变化/);
+  await db.season.update({where:{id:s.id},data:{producer:"甲"}});
+  await applyQuarterRepair(admin.id,r.id,x.id,[{id:s.id,number:2}]);
+  const log=await db.quarterRepairLog.findFirstOrThrow({where:{repairId:r.id}});
+  await db.season.update({where:{id:s.id},data:{number:3}});
+  await assert.rejects(()=>undoQuarterRepair(admin.id,log.id),/无法安全撤销/);
+  await assert.rejects(()=>execute("admin.quarter.control",{paused:"false"},a),/管理员/);
+  await db.series.deleteMany({where:{id:{in:[x.id,y.id]}}});
+});
+
+test("季度开关默认暂停，暂停不消耗重试，手动查询不受影响且其他队列继续", async () => {
+  const {quarterControl,setQuarterPaused,withQuarterTask,quarterRequestCheckpoint,QuarterPausedError,quarterTaskState}=await import("../../src/lib/quarter-control");
+  await db.quarterControl.deleteMany();
+  assert.equal((await quarterControl()).paused,true);
+  await db.catalogJob.deleteMany();
+  const pending=await db.catalogJob.create({data:{key:"pause-quarter-fixture",kind:"season-sync",sourceId:"pause-fixture"}});
+  await processCatalogJobs(2);
+  assert.equal((await db.catalogJob.findUniqueOrThrow({where:{id:pending.id}})).attempts,0);
+  const other=await db.catalogJob.create({data:{key:"other-queue-fixture",kind:"unknown-test",sourceId:"other"}});
+  await processCatalogJobs(2);
+  assert.notEqual((await db.catalogJob.findUniqueOrThrow({where:{id:other.id}})).attempts,0);
+  await quarterRequestCheckpoint("手动查询");
+  await setQuarterPaused(false);
+  const running=await db.catalogJob.create({data:{key:"pause-mid-fixture",kind:"season-sync",sourceId:"pause-mid",status:"RUNNING:fixture"}});
+  await assert.rejects(()=>withQuarterTask({queue:"catalog",id:running.id,token:"RUNNING:fixture"},async()=>{await quarterRequestCheckpoint("第一次请求");await setQuarterPaused(true);await quarterRequestCheckpoint("下一次请求");}),QuarterPausedError);
+  const state=await quarterTaskState(); assert.equal(state.paused,true);
+  assert.ok(state.groups.find(g=>g.kind==="season-sync"));
+  await db.catalogJob.deleteMany({where:{id:{in:[pending.id,other.id,running.id]}}});
+  await setQuarterPaused(false);
+});
+
+test("后台资料请求结束后暂停，不再查询身份；继续后衔接续季发现", async () => {
+  const {setQuarterPaused}=await import("../../src/lib/quarter-control");
+  const before=available, fetchBefore=globalThis.fetch;
+  available=[fixture(12041,"请求边界暂停测试","暂停制作")];
+  const sourceId=available[0].series_id;
+  const series=await db.series.create({data:{title:available[0].title,normalizedTitle:available[0].title,producer:"暂停制作"}});
+  await db.season.create({data:{sourceId,seriesId:series.id,title:available[0].title,producer:"暂停制作"}});
+  await db.catalogJob.deleteMany();
+  const job=await db.catalogJob.create({data:{key:`pause-real:${sourceId}`,kind:"season-sync",sourceId}});
+  const calls=sourceCalls.length;
+  try {
+    await setQuarterPaused(false);
+    globalThis.fetch=async (...args: Parameters<typeof fetch>)=>{
+      const response=await fetchBefore(...args);
+      if(new URL(String(args[0])).pathname==="/episodes") await setQuarterPaused(true);
+      return response;
+    };
+    await processCatalogJobs(1);
+    const paused=await db.catalogJob.findUniqueOrThrow({where:{id:job.id}});
+    assert.equal(paused.status,"PENDING"); assert.equal(paused.attempts,0); assert.equal(paused.error,null);
+    assert.equal((await db.season.findUniqueOrThrow({where:{sourceId}})).syncError,null);
+    assert.ok(sourceCalls.slice(calls).includes("/episodes"));
+    assert.ok(!sourceCalls.slice(calls).includes("/season-identity"));
+    globalThis.fetch=fetchBefore;
+    await setQuarterPaused(false);
+    await processCatalogJobs(1);
+    assert.equal((await db.catalogJob.findUniqueOrThrow({where:{id:job.id}})).status,"DONE");
+    assert.equal((await db.catalogJob.findFirstOrThrow({where:{sourceId,kind:"season-discovery"}})).status,"PENDING");
+  } finally {
+    globalThis.fetch=fetchBefore;available=before;
+    await db.catalogJob.deleteMany({where:{sourceId}});
+    await db.series.delete({where:{id:series.id}});
+    await setQuarterPaused(false);
+  }
+});
+
+test("暂停阻止订阅定时检查，恢复后使用短事务租约处理", async()=>{
+  const {setQuarterPaused}=await import("../../src/lib/quarter-control");
+  await db.catalogJob.deleteMany();
+  await db.jobRun.deleteMany();
+  const s=await db.series.create({data:{title:"暂停订阅测试",normalizedTitle:"暂停订阅测试"}});
+  await db.season.create({data:{sourceId:"subscription-pause-fixture",title:"暂停订阅测试",seriesId:s.id}});
+  await db.subscription.create({data:{userId:a.id,seriesId:s.id,baselineIds:["subscription-pause-fixture"]}});
+  try {
+    await setQuarterPaused(true);
+    const calls=sourceCalls.length;
+    await tick();
+    assert.equal(sourceCalls.length,calls);
+    const pending=await db.jobRun.findFirstOrThrow({where:{key:{endsWith:`:${s.id}`}}});
+    assert.equal(pending.status,"PENDING"); assert.equal(pending.attempts,0);
+    // Expired leases can be reclaimed without waiting for a process restart.
+    await db.jobRun.update({where:{key:pending.key},data:{status:"RUNNING:dead-worker",lockedUntil:new Date(0)}});
+    await setQuarterPaused(false);
+    await tick();
+    const completed=await db.jobRun.findUniqueOrThrow({where:{key:pending.key}});
+    assert.equal(completed.status,"DONE");assert.equal(completed.lockedUntil,null);
+    assert.ok(sourceCalls.length>calls);
+  } finally {
+    await db.series.delete({where:{id:s.id}});
+    await db.jobRun.deleteMany({where:{key:{endsWith:`:${s.id}`}}});
+    await setQuarterPaused(false);
+  }
 });

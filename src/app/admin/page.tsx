@@ -1,3 +1,4 @@
+import QuarterRepairManager from "@/components/quarter-repair-manager";
 import { canonicalSeriesTitle, seasonTitleOrder } from "@/lib/rules";
 import CandidateReview from "@/components/candidate-review";
 import SeriesManager from "@/components/series-manager";
@@ -21,6 +22,9 @@ export default async function Admin({
     targetSeries?: string;
     seriesQ?: string;
     seriesOffset?: string;
+    seriesMode?: string;
+    repairLevel?: string;
+    repairPage?: string;
   }>;
 }) {
   const u = await currentUser();
@@ -36,7 +40,6 @@ export default async function Admin({
     db.series.findMany({
       where: { mergedIntoId: null },
       orderBy: { createdAt: "desc" },
-      take: 200,
     }),
     db.season.findMany({ orderBy: { createdAt: "desc" }, take: 200 }),
     db.mailJob.findMany({
@@ -72,6 +75,7 @@ export default async function Admin({
             />
           </AdminSection>
           <AdminSection title="纠正季度关联" open={input.panel === "series"}>
+            <QuarterRepairManager input={input} />
             <SeriesManager
               series={series.map((s) => ({ id: s.id, title: s.title }))}
               input={input}

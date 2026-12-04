@@ -1,3 +1,4 @@
+import { quarterTaskState } from "@/lib/quarter-control";
 import { evaluationsHidden } from "@/lib/evaluation-privacy";
 import { searchNovels } from "@/lib/fanqie";
 import { novelJobState, visibleNovelCollection } from "@/lib/novels";
@@ -77,6 +78,10 @@ export async function GET(
   const path = (await params).path;
   const user = await sessionUser(req.cookies.get(SESSION_COOKIE)?.value);
   try {
+    if (path.join(".") === "admin.quarter.status") {
+      if (user?.role !== "ADMIN") return json({ error: "需要管理员权限" }, { status: 403 });
+      return json(await quarterTaskState());
+    }
     if (path[0] === "health") {
       await db.$queryRaw`SELECT 1`;
       return json({ ok: true });

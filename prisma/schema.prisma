@@ -228,6 +228,9 @@ model JobRun {
   error String?
   attempts Int @default(0)
   availableAt DateTime @default(now())
+  status String @default("PENDING")
+  lockedUntil DateTime?
+  phase String @default("")
 }
 
 model Novel {
@@ -328,7 +331,41 @@ model CatalogJob {
   lockedUntil DateTime?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  phase String @default("")
   @@index([status, availableAt])
+}
+
+model QuarterControl {
+  id String @id @default("global")
+  paused Boolean @default(true)
+  heartbeatAt DateTime?
+  updatedAt DateTime @updatedAt
+}
+
+model QuarterRepair {
+  id String @id @default(cuid())
+  fingerprint String @unique
+  level String
+  reason String
+  seriesIds String[]
+  targetId String
+  evidence Json
+  status String @default("PENDING")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([status, level])
+}
+
+model QuarterRepairLog {
+  id String @id @default(cuid())
+  repairId String
+  actorId String
+  before Json
+  after Json
+  createdAt DateTime @default(now())
+  undoneAt DateTime?
+  undoneBy String?
+  @@index([createdAt])
 }
 
 model TimelineEvent {

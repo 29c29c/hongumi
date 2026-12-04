@@ -1,3 +1,4 @@
+import { coverKey } from "@/lib/cover-archive";
 import Link from "next/link";
 import { db } from "@/lib/db";
 import { searchSourcePage } from "@/lib/upstream";
@@ -8,6 +9,7 @@ export type SeriesManagerInput = {
   targetSeries?: string;
   seriesQ?: string;
   seriesOffset?: string;
+  seriesMode?: string;
 };
 export default async function SeriesManager({
   series,
@@ -22,6 +24,7 @@ export default async function SeriesManager({
       0,
       Math.min(10000, Math.floor(Number(input.seriesOffset) || 0)),
     );
+  const mode = input.seriesMode === "upstream" ? "upstream" : "local";
   let error = "",
     result: Awaited<ReturnType<typeof searchSourcePage>> | undefined;
   const local = target
@@ -30,11 +33,12 @@ export default async function SeriesManager({
           ? { title: { contains: q, mode: "insensitive" } }
           : { seriesId: target.id },
         include: { series: { select: { title: true } } },
-        take: 100,
+        take: 101,
+        skip: mode === "local" ? offset : 0,
         orderBy: [{ number: "asc" }, { id: "asc" }],
       })
     : [];
-  if (target && q)
+  if (target && q && mode === "upstream")
     try {
       result = await searchSourcePage(q, offset);
     } catch (e) {
@@ -50,8 +54,12 @@ export default async function SeriesManager({
       where: { kind: "season", sourceId: { in: sourceIds } },
     }),
   ]);
+  const covers = [...local, ...known].map(s => s.cover).filter(Boolean);
+  const assets = await db.coverAsset.findMany({ where: { id: { in: covers.map(coverKey) }, bytes: { not: null } }, select: { id: true } });
+  const localImages = new Set(assets.map(a => a.id));
+  const localImage = (cover: string) => cover && localImages.has(coverKey(cover)) ? `/api/covers/${coverKey(cover)}?local=1` : "";
   const rows = new Map<string, LinkRow>(
-    local.map((s) => [
+    local.slice(0, 100).map((s) => [
       s.sourceId,
       {
         sourceId: s.sourceId,
@@ -61,6 +69,8 @@ export default async function SeriesManager({
         current: s.seriesId === target?.id,
         blocked: false,
         local: true,
+        producer: s.producer,
+        image: localImage(s.cover),
       },
     ]),
   );
@@ -76,6 +86,8 @@ export default async function SeriesManager({
       current: saved?.seriesId === target?.id,
       blocked: blocked.some((b) => b.sourceId === item.sourceId),
       local: !!saved,
+      producer: saved?.producer || item.producer,
+      image: saved ? localImage(saved.cover) : "",
     });
   }
   return (
@@ -110,11 +122,13 @@ export default async function SeriesManager({
             aria-label="搜索系列作品"
             defaultValue={q}
             maxLength={120}
-            placeholder="输入剧名，查询已收录条目和红果作品"
+            placeholder="输入剧名，选择数据库搜索或数据库+红果搜索"
           />
         </label>
-        <button>搜索并选择作品</button>
+        <button name="seriesMode" value="local">数据库搜索</button>
+        <button name="seriesMode" value="upstream">数据库+红果搜索</button>
       </form>
+      <p className="muted">当前模式：{mode === "local" ? "数据库搜索（不访问上游）" : "数据库+红果搜索"}</p>
       {error ? (
         <p className="error" role="alert">
           {error}。以下仍展示匹配的已收录条目。
@@ -124,7 +138,7 @@ export default async function SeriesManager({
         <>
           <h3>关联到：{target.title}</h3>
           <SeriesLinker
-            key={`${target.id}:${q}:${offset}`}
+            key={`${target.id}:${q}:${offset}:${mode}`}
             seriesId={target.id}
             rows={[...rows.values()]}
           />
@@ -132,10 +146,11 @@ export default async function SeriesManager({
       ) : (
         <p className="muted">选择系列后，不填关键词可查看它已有的作品。</p>
       )}
+      {target && mode === "local" && local.length > 100 ? <Link href={`/admin?${new URLSearchParams({ panel: "series", targetSeries: target.id, seriesQ: q, seriesOffset: String(offset + 100), seriesMode: mode })}#series-manager`}>更多数据库搜索结果 →</Link> : null}
       {target && result?.hasMore ? (
         <p>
           <Link
-            href={`/admin?${new URLSearchParams({ panel: "series", targetSeries: target.id, seriesQ: q, seriesOffset: String(result.nextOffset) })}#series-manager`}
+            href={`/admin?${new URLSearchParams({ panel: "series", targetSeries: target.id, seriesQ: q, seriesOffset: String(result.nextOffset), seriesMode: mode })}#series-manager`}
           >
             更多红果搜索结果 →
           </Link>

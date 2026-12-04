@@ -1,3 +1,4 @@
+import { quarterHeartbeat } from "../src/lib/quarter-control";
 import { processHongguoJobs } from "../src/lib/hongguo-account";
 import "dotenv/config";
 import { processCatalogJobs } from "../src/lib/novels";
@@ -22,6 +23,7 @@ async function runCatalog() {
   if (catalogRunning) return;
   catalogRunning = true;
   try {
+    await quarterHeartbeat();
     await processCatalogJobs(2);
   } catch (e) {
     console.error("[catalog]", e instanceof Error ? e.message : "同步失败");

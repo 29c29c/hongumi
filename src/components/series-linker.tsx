@@ -9,6 +9,8 @@ export type LinkRow = {
   current: boolean;
   blocked: boolean;
   local: boolean;
+  producer: string;
+  image: string;
 };
 export default function SeriesLinker({
   rows,
@@ -47,6 +49,8 @@ export default function SeriesLinker({
       </div>
       {rows.map((row) => (
         <article className="candidate-row" key={row.sourceId}>
+          {row.image && <img className="linker-local-image" src={row.image} alt={`${row.title} 本地剧照`} loading="lazy" onError={e => { e.currentTarget.style.display = "none"; }} />}
+          <p className="muted">制作方：{row.producer || "缺失"}</p>
           <label className="check">
             <input
               type="checkbox"

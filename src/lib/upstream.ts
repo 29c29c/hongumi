@@ -1,3 +1,4 @@
+import { quarterRequestCheckpoint, QuarterPausedError } from "./quarter-control";
 import { z } from "zod";
 import { searchQueries, titleRelevance } from "./search-plan";
 import { searchOfficialPage } from "./hongguo-web";
@@ -62,6 +63,7 @@ async function request(
   params: Record<string, string> = {},
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
+  await quarterRequestCheckpoint(path);
   const base = process.env.HONGGUO_URL || "http://127.0.0.1:8000";
   try {
     if (!cachedKey && !process.env.HONGGUO_API_KEY) {
@@ -77,6 +79,7 @@ async function request(
     }
     const url = new URL(path, base);
     Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
+    await quarterRequestCheckpoint(path);
     const res = await fetch(url, {
       headers: { "x-api-key": process.env.HONGGUO_API_KEY || cachedKey },
       cache: "no-store",
@@ -97,7 +100,7 @@ async function request(
       throw new SourceReadError("FORMAT","红果数据服务返回格式异常");
     return data;
   } catch (e) {
-    if(e instanceof SourceReadError)throw e;
+    if(e instanceof SourceReadError || e instanceof QuarterPausedError)throw e;
     throw new SourceReadError("NETWORK", "红果数据服务连接失败或超时");
   }
 }
@@ -176,7 +179,7 @@ export async function seasonCandidates(
       series_id: item.sourceId,
       title: item.title,
       any: "1",
-    }).catch(() => ({ seasons: [] })),
+    }).catch(e => { if (e instanceof QuarterPausedError) throw e; return { seasons: [] }; }),
     // The upstream treats 第二季, 第2季, and a bare 2 differently. Keep all variants.
     (async () => {
       const queries = [base, ...searchQueries(item.title, knownNumbers)].filter((q, i, all) => all.indexOf(q) === i);
@@ -186,6 +189,7 @@ export async function seasonCandidates(
       return results;
     })(),
   ]);
+  await quarterRequestCheckpoint();
   if (!Array.isArray(related.seasons))
     throw new Error("红果关联季度响应格式异常");
   const pages = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
@@ -327,7 +331,8 @@ export async function sourceIdentity(
         aiType: string(d.ai_usage_type),
       };
     }
-  } catch {
+  } catch (e) {
+    if (e instanceof QuarterPausedError) throw e;
     /* Older/unavailable source: use the conservative algorithm instead. */
   }
   if (identityCache.size >= 256)

@@ -2276,3 +2276,25 @@ p {
 .hg-badges span { background: #f6edf1; color: #8c4b67; font-size: 12px; border-radius: 4px; padding: 2px 6px; }
 .hongguo-library .tabs button.active { color: var(--accent, #cf6a91); border-bottom: 2px solid currentColor; }
 @media (max-width: 600px) { .hg-sync-grid { grid-template-columns: 1fr; gap: 12px; } .hg-account { padding: 14px; } .hg-cover { width: 58px; height: 84px; } }
+
+/* Local quarter repair: comparison cards keep provenance and images together. */
+.quarter-tasks { border: 1px solid var(--line); padding: 16px; border-radius: 10px; margin-bottom: 24px; background: var(--surface); }
+.quarter-table { overflow-x: auto; }
+.quarter-table table { width: 100%; border-collapse: collapse; white-space: nowrap; }
+.quarter-table th, .quarter-table td { padding: 7px 10px; text-align: left; border-bottom: 1px solid var(--line); }
+.repair-group { border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin: 16px 0; overflow-wrap: anywhere; }
+.repair-group h4 { margin: 0 0 10px; font-size: 15px; }
+.repair-group h5 { margin: 0; font-size: 14px; }
+.repair-level { display: inline-block; border-radius: 5px; padding: 1px 7px; font-size: 12px; background: #fff2db; color: #805b20; }
+.repair-level.high { background: #eaf4ee; color: #336745; }
+.repair-level.conflict { background: #fff0f0; color: #ad4343; }
+.repair-comparison { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr)); gap: 12px; margin: 14px 0; }
+.repair-family { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 7px; padding: 12px; }
+.repair-season { display: grid; grid-template-columns: 86px minmax(0, 1fr); gap: 12px; border-top: 1px solid var(--line); padding: 12px 0; }
+.repair-season img { display: block; width: 86px; height: 120px; object-fit: cover; border-radius: 5px; }
+.repair-no-image { width: 86px; height: 120px; background: var(--blue-pale); color: #577382; display: flex; align-items: center; justify-content: center; text-align: center; padding: 10px; border-radius: 5px; font-size: 12px; }
+.repair-season p { margin: 6px 0; }
+.repair-season input[type=number] { width: 80px; }
+.repair-group select { max-width: 100%; }
+.linker-local-image { width: 70px; height: 96px; object-fit: cover; border-radius: 5px; }
+@media (max-width: 600px) { .repair-group, .quarter-tasks { padding: 10px; } .repair-season { grid-template-columns: 70px minmax(0, 1fr); gap: 9px; } .repair-season img, .repair-no-image { width: 70px; height: 100px; } }
