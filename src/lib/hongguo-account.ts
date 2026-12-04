@@ -5,7 +5,8 @@ import { db, type Tx } from "./db";
 import { coverKey, coverUrl } from "./cover-archive";
 import { detailSource, SourceReadError } from "./upstream";
 import { importFailure } from "./hongguo-import-errors";
-import { saveDetail } from "./catalog";
+import { saveDetail, queueSeasonSync } from "./catalog";
+import { enqueueCatalog } from "./novels";
 import {
   categories,
   AccountError,
@@ -398,6 +399,36 @@ export type AccountAdapter = {
   detail: typeof detailSource;
   pace: typeof pacedAccount;
 };
+
+// Old batch imports did not queue season identity/discovery. Backfill only
+// missing tasks; completed/failed jobs keep their existing retry history.
+export async function scheduleHongguoSeasonSync() {
+  if (!featureEnabled()) return;
+  const rows = await db.$queryRaw<{ sourceId: string }[]>`
+    SELECT DISTINCT s."sourceId" FROM "HongguoImportItem" i
+    JOIN "HongguoJob" b ON b.id=i."jobId" AND b.kind='IMPORT'
+    JOIN "Season" s ON s.id=i."seasonId" AND s."sourceId"=i."sourceId"
+    WHERE i.status IN ('DONE','EXISTS')
+      AND NOT EXISTS (SELECT 1 FROM "CatalogJob" j WHERE j.key='season-sync:' || s."sourceId" || '::manual')
+      AND NOT EXISTS (SELECT 1 FROM "CatalogBlock" c WHERE c.kind='season' AND c."sourceId"=s."sourceId")
+    ORDER BY s."sourceId" LIMIT 100`;
+  for (const { sourceId } of rows)
+    await db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`source:${sourceId}`}))::text`;
+      if (
+        !(await tx.season.findUnique({
+          where: { sourceId },
+          select: { id: true },
+        })) ||
+        (await tx.catalogBlock.findUnique({
+          where: { kind_sourceId: { kind: "season", sourceId } },
+          select: { id: true },
+        }))
+      )
+        return;
+      await enqueueCatalog(tx, "season-sync", sourceId, undefined, "manual");
+    });
+}
 const official: AccountAdapter = {
   createQr: createOfficialQr,
   pollQr: pollOfficialQr,
@@ -749,6 +780,7 @@ async function importItem(job: HongguoJob, adapter: AccountAdapter) {
         if (!known && !detail)
           throw new AccountError("FORMAT", "条目已被删除，请刷新后重试");
         const season = known || (await saveDetail(tx, detail!));
+        await queueSeasonSync(tx, season.sourceId);
         await tx.hongguoImportItem.update({
           where: { id: item.id },
           data: {

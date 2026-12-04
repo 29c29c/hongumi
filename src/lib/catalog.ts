@@ -157,7 +157,7 @@ export async function repairSeriesNames() {
     cursor = page.at(-1)!.id;
   }
 }
-async function queueSeasonSync(tx: Tx, sourceId: string) {
+export async function queueSeasonSync(tx: Tx, sourceId: string) {
   const job = await enqueueCatalog(tx, "season-sync", sourceId, undefined, "manual");
   await tx.catalogJob.updateMany({
     where: { id: job.id, status: { in: ["DONE", "FAILED"] } },

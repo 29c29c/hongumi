@@ -18,6 +18,7 @@ import {
   processHongguoJobs,
   hongguoLibrary,
   hongguoAccountState,
+  scheduleHongguoSeasonSync,
   type AccountAdapter,
 } from "../../src/lib/hongguo-account";
 import { GET, POST } from "../../src/app/api/hongguo/[...path]/route";
@@ -532,7 +533,7 @@ test("读取接口按用户归属鉴权，GET 不轮询上游；写请求拒绝�
     403,
   );
 });
-test("批量收录后台导入完整分集，不创建个人收藏或季度发现；重复提交返回在途任务", async () => {
+test("批量收录完整分集后排队补全季度，不创建个人收藏；重复提交返回在途任务", async () => {
   await sync();
   const rows = await hongguoLibrary(alice, { catalogued: "no" });
   await assert.rejects(
@@ -552,13 +553,21 @@ test("批量收录后台导入完整分集，不创建个人收藏或季度发�
     0,
   );
   assert.equal(
+    (
+      await db.catalogJob.findFirstOrThrow({
+        where: { sourceId: sid, kind: "season-sync" },
+      })
+    ).status,
+    "PENDING",
+  );
+  assert.equal(
     await db.catalogJob.count({
       where: {
         sourceId: sid,
         kind: { in: ["season-sync", "season-discovery"] },
       },
     }),
-    0,
+    1,
   );
   assert.equal((await hongguoLibrary(alice, { catalogued: "yes" })).total, 1);
   const cover = "https://cover.example.invalid/hongguo-library.jpg";
@@ -593,6 +602,99 @@ test("批量收录后台导入完整分集，不创建个人收藏或季度发�
     where: { bindingId: binding.id, sourceId: "9912167247230078016" },
   });
 });
+test("已存在条目的批量收录复用在途季度补全任务，旧批次只补建一次且不重置失败次数", async () => {
+  const season = await db.season.findUniqueOrThrow({
+    where: { sourceId: sid },
+  });
+  const member = (await hongguoLibrary(alice, { catalogued: "yes" })).rows.find(
+    (r) => r.sourceId === sid,
+  )!;
+  const queued = await db.catalogJob.findFirstOrThrow({
+    where: { sourceId: sid, kind: "season-sync" },
+  });
+  await db.catalogJob.update({
+    where: { id: queued.id },
+    data: { status: "RUNNING:test", lockedUntil: new Date(Date.now() + 60000) },
+  });
+  await requestHongguoImport(alice, [member.id]);
+  await drain({
+    ...adapter,
+    detail: async () => {
+      assert.fail("已收录不能再次同步读取分集");
+    },
+  });
+  assert.equal(
+    await db.catalogJob.count({
+      where: { sourceId: sid, kind: "season-sync" },
+    }),
+    1,
+  );
+  assert.equal(
+    (await db.catalogJob.findUniqueOrThrow({ where: { id: queued.id } }))
+      .status,
+    "RUNNING:test",
+  );
+  await db.catalogJob.delete({ where: { id: queued.id } });
+  process.env.HONGGUO_ACCOUNT_ENABLED = "false";
+  try {
+    await scheduleHongguoSeasonSync();
+    assert.equal(
+      await db.catalogJob.count({
+        where: { sourceId: sid, kind: "season-sync" },
+      }),
+      0,
+    );
+  } finally {
+    process.env.HONGGUO_ACCOUNT_ENABLED = "true";
+  }
+  const block = await db.catalogBlock.create({
+    data: { kind: "season", sourceId: sid, title: season.title },
+  });
+  try {
+    await scheduleHongguoSeasonSync();
+    assert.equal(
+      await db.catalogJob.count({
+        where: { sourceId: sid, kind: "season-sync" },
+      }),
+      0,
+    );
+  } finally {
+    await db.catalogBlock.delete({ where: { id: block.id } });
+  }
+  await Promise.all([scheduleHongguoSeasonSync(), scheduleHongguoSeasonSync()]);
+  assert.equal(
+    await db.catalogJob.count({
+      where: { sourceId: sid, kind: "season-sync" },
+    }),
+    1,
+  );
+  const restored = await db.catalogJob.findFirstOrThrow({
+    where: { sourceId: sid, kind: "season-sync" },
+  });
+  assert.equal(restored.status, "PENDING");
+  await db.catalogJob.update({
+    where: { id: restored.id },
+    data: { status: "FAILED", attempts: 3, error: "fixture failure" },
+  });
+  await scheduleHongguoSeasonSync();
+  const failed = await db.catalogJob.findUniqueOrThrow({
+    where: { id: restored.id },
+  });
+  assert.equal(failed.status, "FAILED");
+  assert.equal(failed.attempts, 3);
+  assert.equal(failed.error, "fixture failure");
+  await db.catalogJob.update({
+    where: { id: restored.id },
+    data: { status: "DONE" },
+  });
+  await scheduleHongguoSeasonSync();
+  assert.equal(
+    (await db.catalogJob.findUniqueOrThrow({ where: { id: restored.id } }))
+      .status,
+    "DONE",
+  );
+});
+
 test("待上线与管理员屏蔽不能绕过收录，风险响应暂停同步", async () => {
   await sync({
     ...adapter,

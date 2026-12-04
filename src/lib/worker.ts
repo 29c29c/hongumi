@@ -1,4 +1,5 @@
 import { scheduleCoverArchives } from "./cover-archive";
+import { scheduleHongguoSeasonSync } from "./hongguo-account";
 import { scheduleCatalog } from "./novels";
 import { db } from "./db";
 import { discoverSeries } from "./catalog";
@@ -6,6 +7,7 @@ import { deliverMail } from "./mail";
 import { scheduleSlot } from "./rules";
 export async function tick() {
   await scheduleCoverArchives();
+  await scheduleHongguoSeasonSync();
   await deliverMail();
   await scheduleCatalog();
   await db.$transaction(

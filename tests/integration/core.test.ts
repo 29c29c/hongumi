@@ -3180,6 +3180,145 @@ test("点击收录只等待完整分集，补全及季度发现持久化到后�
 });
 
 
+test("红果片单批量收录在后台完成季度身份补全和后续季度自动关联", async () => {
+  const account = await import("../../src/lib/hongguo-account");
+  const { encryptAccount } = await import(
+    "../../src/lib/hongguo-account-rules"
+  );
+  const { detailSource } = await import("../../src/lib/upstream");
+  const feature = process.env.HONGGUO_ACCOUNT_ENABLED,
+    key = process.env.HONGGUO_ACCOUNT_KEY;
+  const beforeAvailable = available;
+  const ids = ["9912048800000000011", "9912048800000000012"];
+  identityFixtures = undefined;
+  regressionSearch = false;
+  sourceFail = false;
+  available = [
+    {
+      ...fixture(10111, "片单续季验证第一季", "片单验证制作"),
+      series_id: ids[0],
+    },
+    {
+      ...fixture(10112, "片单续季验证第二季", "片单验证制作"),
+      series_id: ids[1],
+    },
+  ];
+  process.env.HONGGUO_ACCOUNT_ENABLED = "true";
+  process.env.HONGGUO_ACCOUNT_KEY = "ab".repeat(32);
+  const binding = await db.hongguoBinding.create({
+    data: {
+      userId: b.id,
+      uid: "batch-followup-fixture",
+      name: "片单测试",
+      credentials: encryptAccount({ cookies: [], token: "fixture" }, b.id),
+    },
+  });
+  try {
+    const member = await db.hongguoMember.create({
+      data: {
+        bindingId: binding.id,
+        category: "favorite",
+        sourceId: ids[0],
+        title: available[0].title,
+      },
+    });
+    const { jobId } = await account.requestHongguoImport(b.id, [member.id]);
+    const adapter: import("../../src/lib/hongguo-account").AccountAdapter = {
+      createQr: async () => {
+        throw Error("unused");
+      },
+      pollQr: async () => {
+        throw Error("unused");
+      },
+      verify: async () => {
+        throw Error("unused");
+      },
+      page: async () => {
+        throw Error("unused");
+      },
+      detail: detailSource,
+      pace: async (_uid, fn) => fn(),
+    };
+    sourceCalls.length = 0;
+    await account.processHongguoJobs(adapter);
+    const root = await db.season.findUniqueOrThrow({
+      where: { sourceId: ids[0] },
+    });
+    assert.equal(await db.episode.count({ where: { seasonId: root.id } }), 3);
+    assert.equal(
+      (await db.hongguoImportItem.findFirstOrThrow({ where: { jobId } }))
+        .status,
+      "DONE",
+    );
+    assert.equal(sourceCalls.filter((p) => p === "/episodes").length, 1);
+    assert.ok(
+      !sourceCalls.some((p) =>
+        ["/search", "/seasons", "/season-identity"].includes(p),
+      ),
+    );
+    const sync = await db.catalogJob.findFirstOrThrow({
+      where: { sourceId: ids[0], kind: "season-sync" },
+    });
+    await db.catalogJob.update({
+      where: { id: sync.id },
+      data: { createdAt: new Date(0), availableAt: new Date(0) },
+    });
+    await processCatalogJobs(1);
+    assert.equal(
+      (await db.catalogJob.findUniqueOrThrow({ where: { id: sync.id } }))
+        .status,
+      "DONE",
+    );
+    assert.ok(sourceCalls.includes("/season-identity"));
+    const discovery = await db.catalogJob.findFirstOrThrow({
+      where: { sourceId: ids[0], kind: "season-discovery" },
+    });
+    await db.catalogJob.update({
+      where: { id: discovery.id },
+      data: { createdAt: new Date(0), availableAt: new Date(0) },
+    });
+    await processCatalogJobs(1);
+    assert.equal(
+      (await db.catalogJob.findUniqueOrThrow({ where: { id: discovery.id } }))
+        .status,
+      "DONE",
+    );
+    const sequel = await db.season.findUniqueOrThrow({
+      where: { sourceId: ids[1] },
+    });
+    assert.equal(sequel.seriesId, root.seriesId);
+    assert.equal(
+      await db.collection.count({
+        where: { seasonId: { in: [root.id, sequel.id] } },
+      }),
+      0,
+    );
+    assert.equal(
+      await db.subscription.count({ where: { seriesId: root.seriesId } }),
+      0,
+    );
+  } finally {
+    available = beforeAvailable;
+    await db.hongguoBinding.delete({ where: { id: binding.id } });
+    const saved = await db.season.findMany({
+      where: { sourceId: { in: ids } },
+      select: { seriesId: true },
+    });
+    await db.season.deleteMany({ where: { sourceId: { in: ids } } });
+    await db.series.deleteMany({
+      where: {
+        id: { in: saved.map((s) => s.seriesId) },
+        seasons: { none: {} },
+      },
+    });
+    await db.catalogJob.deleteMany({ where: { sourceId: { in: ids } } });
+    if (feature === undefined) delete process.env.HONGGUO_ACCOUNT_ENABLED;
+    else process.env.HONGGUO_ACCOUNT_ENABLED = feature;
+    if (key === undefined) delete process.env.HONGGUO_ACCOUNT_KEY;
+    else process.env.HONGGUO_ACCOUNT_KEY = key;
+  }
+});
+
 test("下架/空响应保留元数据、来源、分集和所有个人记录，封面离线上游仍可读取", async () => {
   identityFixtures = undefined; regressionSearch = false; sourceFail = false;
   available = [fixture(11001, "下架保留验证第一季", "归档制作")];
