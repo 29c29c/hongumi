@@ -273,6 +273,7 @@ export async function hongguoLibrary(
     catalogued?: string;
     category?: string;
     collected?: string;
+    order?: string;
     q?: string;
     page?: string;
   },
@@ -308,6 +309,7 @@ export async function hongguoLibrary(
   // Keep the existing catalogue view order. Pending entries use the exact
   // category snapshot order, choosing one occurrence before SQL pagination.
   const categoryOrder = Prisma.sql`CASE m.category WHEN 'favorite' THEN 0 WHEN 'like' THEN 1 ELSE 2 END`;
+  const direction = input.order === "desc" ? Prisma.sql`DESC` : Prisma.sql`ASC`;
   const ids = catalogued
     ? await db.$queryRaw<
         { sourceId: string }[]
@@ -319,7 +321,7 @@ export async function hongguoLibrary(
         WHERE ${condition}
         ORDER BY m."sourceId", ${categoryOrder}, m."sourcePosition" ASC NULLS LAST
       ) SELECT "sourceId" FROM ordered
-      ORDER BY priority, "sourcePosition" ASC NULLS LAST, "sourceId"
+      ORDER BY priority, "sourcePosition" ${direction} NULLS LAST, "sourceId"
       LIMIT 20 OFFSET ${(page - 1) * 20}`;
   const sourceIds = ids.map((i) => i.sourceId);
   const [members, seasons, blocks] = await Promise.all([

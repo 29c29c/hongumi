@@ -249,6 +249,52 @@ test("待收录保存红果分页顺序，合并去重后分页，完整重同�
       [...first.rows, ...second.rows].map((r) => r.sourceId),
       [...sequence, liked, reserved, unreleased],
     );
+    const descending = { ...query, order: "desc" };
+    const reversed = [...sequence].reverse();
+    assert.deepEqual(
+      [
+        ...(await hongguoLibrary(alice, descending)).rows,
+        ...(await hongguoLibrary(alice, { ...descending, page: "2" })).rows,
+      ].map((r) => r.sourceId),
+      [...reversed, liked, unreleased, reserved],
+    );
+    assert.deepEqual(
+      (
+        await hongguoLibrary(alice, {
+          ...descending,
+          category: "favorite",
+          page: "2",
+        })
+      ).rows.map((r) => r.sourceId),
+      reversed.slice(20),
+    );
+    assert.deepEqual(
+      (
+        await hongguoLibrary(alice, { ...descending, category: "like" })
+      ).rows.map((r) => r.sourceId),
+      [liked, sequence[20]],
+    );
+    assert.deepEqual(
+      (
+        await hongguoLibrary(alice, { ...descending, category: "reservation" })
+      ).rows.map((r) => r.sourceId),
+      [unreleased, reserved, sequence[10]],
+    );
+    assert.deepEqual(
+      (
+        await hongguoLibrary(alice, {
+          ...descending,
+          q: `顺序验证 ${sequence[0]}`,
+        })
+      ).rows.map((r) => r.sourceId),
+      [sequence[0]],
+    );
+    assert.deepEqual(
+      (await hongguoLibrary(alice, { ...query, order: "invalid" })).rows.map(
+        (r) => r.sourceId,
+      ),
+      first.rows.map((r) => r.sourceId),
+    );
     assert.deepEqual(
       (
         await hongguoLibrary(alice, {
@@ -275,7 +321,7 @@ test("待收录保存红果分页顺序，合并去重后分页，完整重同�
     const { token: ownToken } = await newSession(alice);
     const response = await GET(
       new NextRequest(
-        "http://localhost/api/hongguo/library?catalogued=no&category=favorite&page=2",
+        "http://localhost/api/hongguo/library?catalogued=no&category=favorite&page=2&order=desc",
         { headers: { cookie: `${SESSION_COOKIE}=${ownToken}` } },
       ),
       { params: Promise.resolve({ path: ["library"] }) },
@@ -285,7 +331,7 @@ test("待收录保存红果分页顺序，合并去重后分页，完整重同�
     assert.equal(payload.sourceOrderReady, true);
     assert.deepEqual(
       payload.rows.map((r: { sourceId: string }) => r.sourceId),
-      sequence.slice(20),
+      reversed.slice(20),
     );
     assert.equal(pageCalls.length, 5); // browsing never calls the source adapter
     // Simulate a pre-migration snapshot; no fabricated timestamp/order backfill.
@@ -341,6 +387,18 @@ test("待收录保存红果分页顺序，合并去重后分页，完整重同�
       [...reverse, added],
     );
     assert.equal(partial.at(-1)?.sourcePosition, null);
+    assert.deepEqual(
+      (
+        await hongguoLibrary(alice, {
+          ...descending,
+          category: "favorite",
+          page: "2",
+        })
+      ).rows
+        .slice(-1)
+        .map((r) => r.sourceId),
+      [added],
+    );
     assert.equal(
       (await hongguoLibrary(alice, { ...query, category: "favorite" }))
         .sourceOrderReady,

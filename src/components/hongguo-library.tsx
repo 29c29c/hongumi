@@ -105,6 +105,7 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
   const [catalogued, setCatalogued] = useState("yes"),
     [category, setCategory] = useState("all"),
     [collected, setCollected] = useState("all"),
+    [order, setOrder] = useState("asc"),
     [q, setQ] = useState(""),
     [search, setSearch] = useState(""),
     [page, setPage] = useState(1);
@@ -129,6 +130,7 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
       catalogued,
       category,
       collected: catalogued === "yes" ? collected : "all",
+      order: catalogued === "no" ? order : "asc",
       q: search,
       page: String(page),
     });
@@ -137,7 +139,7 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
       setLibrary(result);
       setLoading(false);
     }
-  }, [catalogued, category, collected, search, page]);
+  }, [catalogued, category, collected, order, search, page]);
   useEffect(() => {
     let alive = true;
     refreshAccount().catch((e) => {
@@ -258,12 +260,16 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
       setBusy(false);
     }
   }
-  function filter(next: string, kind: "catalogued" | "category" | "collected") {
+  function filter(
+    next: string,
+    kind: "catalogued" | "category" | "collected" | "order",
+  ) {
     setSelected(new Map());
     setPage(1);
     if (kind === "catalogued") setCatalogued(next);
     else if (kind === "category") setCategory(next);
-    else setCollected(next);
+    else if (kind === "collected") setCollected(next);
+    else setOrder(next);
   }
   const choose = (row: Row, checked: boolean) =>
     setSelected((previous) => {
@@ -445,12 +451,37 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
         ))}
       </div>
       {catalogued === "no" ? (
+        <div className="hg-tools" aria-label="红果片单排序">
+          <span>排序：</span>
+          {[
+            ["asc", "正序"],
+            ["desc", "倒序"],
+          ].map(([key, label]) => (
+            <button
+              key={key}
+              aria-pressed={order === key}
+              className={order === key ? "primary" : ""}
+              onClick={() => filter(key, "order")}
+            >
+              {label}
+            </button>
+          ))}
+          <span className="muted">
+            正序保留红果顺序，倒序反向排列；“全部”保持收藏、爱心、预约的分类次序。
+          </span>
+        </div>
+      ) : null}
+      {catalogued === "no" ? (
         <p className="muted">
           {library.sourceOrderReady === false
             ? "点击“同步片单”后，即可按红果片单顺序排列。"
-            : category === "all"
-              ? "按收藏、爱心、预约合并去重，各分类保留最近一次完整同步的红果顺序。"
-              : "按最近一次完整同步的红果片单顺序排列。"}
+            : order === "desc"
+              ? category === "all"
+                ? "按收藏、爱心、预约合并去重，各分类按红果顺序反向排列。"
+                : "按最近一次完整同步的红果片单顺序反向排列。"
+              : category === "all"
+                ? "按收藏、爱心、预约合并去重，各分类保留最近一次完整同步的红果顺序。"
+                : "按最近一次完整同步的红果片单顺序排列。"}
         </p>
       ) : null}
       {catalogued === "yes" ? (
