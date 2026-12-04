@@ -281,7 +281,8 @@ export async function hongguoLibrary(
     where: { userId },
     select: { id: true },
   });
-  if (!b) return { rows: [], total: 0, page: 1, pages: 1 };
+  if (!b)
+    return { rows: [], total: 0, page: 1, pages: 1, sourceOrderReady: true };
   const cat = categories.includes(input.category as Category)
       ? input.category
       : "all",
@@ -300,13 +301,26 @@ export async function hongguoLibrary(
         : Prisma.empty;
   const condition = Prisma.sql`m."bindingId"=${b.id} ${cat !== "all" ? Prisma.sql`AND m.category=${cat}` : Prisma.empty} ${q ? Prisma.sql`AND strpos(lower(COALESCE(s.title,m.title)),lower(${q}))>0` : Prisma.empty} AND ${catalogued ? Prisma.sql`s.id IS NOT NULL` : Prisma.sql`s.id IS NULL`} ${collectionFilter}`;
   const [count] = await db.$queryRaw<
-    { total: number }[]
-  >`SELECT COUNT(DISTINCT m."sourceId")::int AS total FROM "HongguoMember" m LEFT JOIN "Season" s ON s."sourceId"=m."sourceId" WHERE ${condition}`;
+    { total: number; unordered: number }[]
+  >`SELECT COUNT(DISTINCT m."sourceId")::int AS total, COUNT(*) FILTER (WHERE m."sourcePosition" IS NULL)::int AS unordered FROM "HongguoMember" m LEFT JOIN "Season" s ON s."sourceId"=m."sourceId" WHERE ${condition}`;
   const pages = Math.max(1, Math.ceil(count.total / 20)),
     page = Math.min(pages, Math.max(1, Math.floor(Number(input.page) || 1)));
-  const ids = await db.$queryRaw<
-    { sourceId: string }[]
-  >`SELECT m."sourceId" FROM "HongguoMember" m LEFT JOIN "Season" s ON s."sourceId"=m."sourceId" WHERE ${condition} GROUP BY m."sourceId" ORDER BY MAX(m."syncedAt") DESC,m."sourceId" LIMIT 20 OFFSET ${(page - 1) * 20}`;
+  // Keep the existing catalogue view order. Pending entries use the exact
+  // category snapshot order, choosing one occurrence before SQL pagination.
+  const categoryOrder = Prisma.sql`CASE m.category WHEN 'favorite' THEN 0 WHEN 'like' THEN 1 ELSE 2 END`;
+  const ids = catalogued
+    ? await db.$queryRaw<
+        { sourceId: string }[]
+      >`SELECT m."sourceId" FROM "HongguoMember" m LEFT JOIN "Season" s ON s."sourceId"=m."sourceId" WHERE ${condition} GROUP BY m."sourceId" ORDER BY MAX(m."syncedAt") DESC,m."sourceId" LIMIT 20 OFFSET ${(page - 1) * 20}`
+    : await db.$queryRaw<{ sourceId: string }[]>`
+      WITH ordered AS (
+        SELECT DISTINCT ON (m."sourceId") m."sourceId", m."sourcePosition", ${categoryOrder} AS priority
+        FROM "HongguoMember" m LEFT JOIN "Season" s ON s."sourceId"=m."sourceId"
+        WHERE ${condition}
+        ORDER BY m."sourceId", ${categoryOrder}, m."sourcePosition" ASC NULLS LAST
+      ) SELECT "sourceId" FROM ordered
+      ORDER BY priority, "sourcePosition" ASC NULLS LAST, "sourceId"
+      LIMIT 20 OFFSET ${(page - 1) * 20}`;
   const sourceIds = ids.map((i) => i.sourceId);
   const [members, seasons, blocks] = await Promise.all([
     db.hongguoMember.findMany({
@@ -345,6 +359,7 @@ export async function hongguoLibrary(
   );
   return {
     total: count.total,
+    sourceOrderReady: count.unordered === 0,
     page,
     pages,
     rows: sourceIds.map((sourceId) => {
@@ -621,7 +636,7 @@ async function syncPage(job: HongguoJob, adapter: AccountAdapter) {
             sourceId: { notIn: staged.map((i) => i.sourceId) },
           },
         });
-      for (const item of staged)
+      for (const [sourcePosition, item] of staged.entries())
         await tx.hongguoMember.upsert({
           where: {
             bindingId_category_sourceId: {
@@ -630,8 +645,20 @@ async function syncPage(job: HongguoJob, adapter: AccountAdapter) {
               sourceId: item.sourceId,
             },
           },
-          create: { bindingId: binding.id, category, ...item },
-          update: { ...item, syncedAt: new Date() },
+          // Staged arrays preserve first occurrence across pages and restarts.
+          // Incomplete reads may merge metadata but must not replace the last
+          // complete order or assign conflicting positions to new records.
+          create: {
+            bindingId: binding.id,
+            category,
+            ...item,
+            sourcePosition: partial ? null : sourcePosition,
+          },
+          update: {
+            ...item,
+            syncedAt: new Date(),
+            ...(!partial ? { sourcePosition } : {}),
+          },
         });
       await tx.hongguoJob.update({
         where: { id: job.id },

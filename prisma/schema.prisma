@@ -409,6 +409,7 @@ model HongguoMember {
   summary String @default("")
   episodeCount Int @default(0)
   online Boolean @default(true)
+  sourcePosition Int?
   syncedAt DateTime @default(dbgenerated("(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')"))
   @@unique([bindingId, category, sourceId])
   @@index([bindingId, sourceId])

@@ -65,7 +65,13 @@ type Row = {
   private: boolean;
   blocked: boolean;
 };
-type Library = { rows: Row[]; page: number; pages: number; total: number };
+type Library = {
+  rows: Row[];
+  page: number;
+  pages: number;
+  total: number;
+  sourceOrderReady?: boolean;
+};
 type Qr = {
   id: string;
   status: string;
@@ -438,6 +444,15 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
           </button>
         ))}
       </div>
+      {catalogued === "no" ? (
+        <p className="muted">
+          {library.sourceOrderReady === false
+            ? "点击“同步片单”后，即可按红果片单顺序排列。"
+            : category === "all"
+              ? "按收藏、爱心、预约合并去重，各分类保留最近一次完整同步的红果顺序。"
+              : "按最近一次完整同步的红果片单顺序排列。"}
+        </p>
+      ) : null}
       {catalogued === "yes" ? (
         <div className="hg-tools" aria-label="本站收藏状态">
           <span>本站是否已收藏：</span>

@@ -79,6 +79,36 @@ test("待上线预约有独立 ID 命名空间，分集未知仍可保存片单"
   assert.equal(p.items[0].sourceId, `reservation:${sid}`);
   assert.equal(p.items[0].online, false);
 });
+test("三类片单保持接口返回顺序，不按作品 ID、发行时间或本站时间重排", () => {
+  const ids = [
+    "7704293880799185999",
+    "7704293880799185981",
+    "7704293880799185990",
+  ];
+  for (const category of ["favorite", "like", "reservation"] as const) {
+    const rows = [...ids, ids[0]].map((series_id, i) => ({
+      video_data: {
+        series_id,
+        title: `顺序 ${i}`,
+        create_time: 1700000000 + i,
+      },
+    }));
+    const field =
+      category === "favorite"
+        ? "video_shelf_info"
+        : category === "reservation"
+          ? "subscribe_items"
+          : "action_list";
+    const page = parseAccountPage(
+      { data: { [field]: rows, has_more: false } },
+      category,
+    );
+    assert.deepEqual(
+      page.items.map((item) => item.sourceId),
+      ids,
+    );
+  }
+});
 test("缺失数组和游标异常不作空列表；无分页契约标记为不完整", () => {
   assert.throws(() => parseAccountPage({ data: {} }, "favorite"), /格式/);
   const base = { video_shelf_info: [{ book_id: sid, book_name: "短剧" }] };

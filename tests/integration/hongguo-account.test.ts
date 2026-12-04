@@ -181,6 +181,196 @@ test("扫码后首次同步三类，数据库按作品去重并保留分类，�
   assert.ok(!JSON.stringify(state).includes("private-test-token"));
   await assert.rejects(() => requestHongguoSync(alice), /5 分钟/);
 });
+test("待收录保存红果分页顺序，合并去重后分页，完整重同步更新顺序且部分同步保留旧序", async () => {
+  const ids = Array.from({ length: 25 }, (_, n) =>
+      String(9904293880799200000n + BigInt(n)),
+    ),
+    sequence = [...ids.slice(9).reverse(), ...ids.slice(0, 9)],
+    liked = "9904293880799200100",
+    reserved = "9904293880799200101",
+    unreleased = "reservation:9904293880799200102",
+    added = "9904293880799200103";
+  const make = (sourceId: string) => ({
+    ...item(sourceId),
+    title: `顺序验证 ${sourceId}`,
+  });
+  const pageCalls: string[] = [];
+  const ordered: AccountAdapter = {
+    ...adapter,
+    page: async (_c, _u, category, cursor = "0", online = true) => {
+      pageCalls.push(`${category}:${cursor}:${online}`);
+      const list =
+        category === "favorite"
+          ? cursor === "0"
+            ? sequence.slice(0, 12)
+            : [sequence[0], ...sequence.slice(12)]
+          : category === "like"
+            ? [sequence[20], liked]
+            : online
+              ? [sequence[10], reserved]
+              : [unreleased];
+      return {
+        items: list.map((id) => ({ ...make(id), online })),
+        next: category === "favorite" && cursor === "0" ? "12" : null,
+        complete: true,
+        unresolved: 0,
+      };
+    },
+  };
+  const query = { catalogued: "no", q: "顺序验证" };
+  try {
+    await sync(ordered);
+    const binding = await db.hongguoBinding.findUniqueOrThrow({
+      where: { userId: alice },
+    });
+    const stored = await db.hongguoMember.findMany({
+      where: { bindingId: binding.id, category: "favorite" },
+      orderBy: { sourcePosition: "asc" },
+    });
+    assert.deepEqual(
+      stored.map((m) => m.sourceId),
+      sequence,
+    );
+    assert.deepEqual(
+      stored.map((m) => m.sourcePosition),
+      sequence.map((_, i) => i),
+    );
+    assert.equal(pageCalls.filter((c) => c.startsWith("favorite:")).length, 2);
+    // Arbitrary sync timestamps and website collection timestamps never drive this view.
+    await db.hongguoMember.updateMany({
+      where: { bindingId: binding.id, sourceId: sequence.at(-1) },
+      data: { syncedAt: new Date("2099-01-01") },
+    });
+    const first = await hongguoLibrary(alice, query),
+      second = await hongguoLibrary(alice, { ...query, page: "2" });
+    assert.equal(first.sourceOrderReady, true);
+    assert.equal(first.total, 28);
+    assert.deepEqual(
+      [...first.rows, ...second.rows].map((r) => r.sourceId),
+      [...sequence, liked, reserved, unreleased],
+    );
+    assert.deepEqual(
+      (
+        await hongguoLibrary(alice, {
+          ...query,
+          category: "favorite",
+          page: "2",
+        })
+      ).rows.map((r) => r.sourceId),
+      sequence.slice(20),
+    );
+    assert.deepEqual(
+      (await hongguoLibrary(alice, { ...query, category: "like" })).rows.map(
+        (r) => r.sourceId,
+      ),
+      [sequence[20], liked],
+    );
+    assert.deepEqual(
+      (
+        await hongguoLibrary(alice, { ...query, category: "reservation" })
+      ).rows.map((r) => r.sourceId),
+      [sequence[10], reserved, unreleased],
+    );
+    // API consumers receive the same server-side pagination and readiness flag.
+    const { token: ownToken } = await newSession(alice);
+    const response = await GET(
+      new NextRequest(
+        "http://localhost/api/hongguo/library?catalogued=no&category=favorite&page=2",
+        { headers: { cookie: `${SESSION_COOKIE}=${ownToken}` } },
+      ),
+      { params: Promise.resolve({ path: ["library"] }) },
+    );
+    const payload = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(payload.sourceOrderReady, true);
+    assert.deepEqual(
+      payload.rows.map((r: { sourceId: string }) => r.sourceId),
+      sequence.slice(20),
+    );
+    assert.equal(pageCalls.length, 5); // browsing never calls the source adapter
+    // Simulate a pre-migration snapshot; no fabricated timestamp/order backfill.
+    await db.hongguoMember.updateMany({
+      where: { bindingId: binding.id, category: "favorite" },
+      data: { sourcePosition: null },
+    });
+    assert.equal(
+      (await hongguoLibrary(alice, { ...query, category: "favorite" }))
+        .sourceOrderReady,
+      false,
+    );
+    const reverse = [...sequence].reverse();
+    await sync({
+      ...ordered,
+      page: async (c, u, cat, cur, on) =>
+        cat === "favorite"
+          ? {
+              items: reverse.map(make),
+              next: null,
+              complete: true,
+              unresolved: 0,
+            }
+          : ordered.page(c, u, cat, cur, on),
+    });
+    assert.deepEqual(
+      (
+        await hongguoLibrary(alice, { ...query, category: "favorite" })
+      ).rows.map((r) => r.sourceId),
+      reverse.slice(0, 20),
+    );
+    await sync({
+      ...ordered,
+      page: async (c, u, cat, cur, on) =>
+        cat === "favorite"
+          ? {
+              items: [make(reverse[15]), make(added)],
+              next: null,
+              complete: false,
+              unresolved: 0,
+            }
+          : ordered.page(c, u, cat, cur, on),
+    });
+    const partial = await db.hongguoMember.findMany({
+      where: { bindingId: binding.id, category: "favorite" },
+      orderBy: [
+        { sourcePosition: { sort: "asc", nulls: "last" } },
+        { sourceId: "asc" },
+      ],
+    });
+    assert.deepEqual(
+      partial.map((m) => m.sourceId),
+      [...reverse, added],
+    );
+    assert.equal(partial.at(-1)?.sourcePosition, null);
+    assert.equal(
+      (await hongguoLibrary(alice, { ...query, category: "favorite" }))
+        .sourceOrderReady,
+      false,
+    );
+    // A failed category read must retain exactly the last stored order too.
+    await sync({
+      ...ordered,
+      page: async (c, u, cat, cur, on) => {
+        if (cat === "favorite")
+          throw new AccountError("NETWORK", "测试来源暂不可用");
+        return ordered.page(c, u, cat, cur, on);
+      },
+    });
+    assert.deepEqual(
+      (
+        await db.hongguoMember.findMany({
+          where: { bindingId: binding.id, category: "favorite" },
+          orderBy: [
+            { sourcePosition: { sort: "asc", nulls: "last" } },
+            { sourceId: "asc" },
+          ],
+        })
+      ).map((m) => m.sourceId),
+      [...reverse, added],
+    );
+  } finally {
+    await sync(adapter);
+  }
+});
 test("分类失败保留旧快照，完整空快照可移除分类；不完整快照仅合并", async () => {
   await sync({
     ...adapter,
