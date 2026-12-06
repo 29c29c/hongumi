@@ -123,3 +123,50 @@ test('HTTP flow protects local API, reads favorites, persists queue, and clears 
   const disk = fs.readdirSync(path.join(dir, '.runtime')).filter(f => f.endsWith('.json')).map(f => fs.readFileSync(path.join(dir, '.runtime', f), 'utf8')).join('');
   assert.ok(!disk.includes('private')); assert.ok(!disk.includes('hongumi_session'));
 });
+
+test('archived backup markers survive missing files, restart, refresh and resume; unarchive restores local status', async t => {
+  const dir = sandbox(t), queue = new Queue(new Store(dir), engineFor(dir));
+  queue.attach(origin, user); queue.updateItems(items()); queue.enqueue(['c0']); await idle(queue);
+  const ctx = queue.context(), job = ctx.state.jobs[items()[0].sourceId];
+  fs.unlinkSync(queue.file(ctx, job, job.episodes[0]));
+  assert.equal(queue.list(new URLSearchParams('downloadState=abnormal')).total, 1);
+  assert.equal(queue.archive(['c0', 'c1']), 2);
+  assert.equal(queue.enqueue(['c0', 'c1']), 0);
+  queue.control('resume'); await idle(queue);
+  assert.equal(queue.list(new URLSearchParams('downloadState=archived')).total, 2);
+  assert.equal(queue.list(new URLSearchParams('downloadState=undownloaded')).total, 21);
+  assert.equal(queue.list(new URLSearchParams('downloadState=abnormal')).total, 0);
+  const restored = new Queue(new Store(dir), engineFor(dir)); restored.attach(origin, user); restored.updateItems(items());
+  assert.equal(restored.list(new URLSearchParams()).archived, 2);
+  assert.equal(restored.list(new URLSearchParams('downloadState=archived')).items[0].downloadStatus, 'archived');
+  restored.attach(origin, { ...user, id: 'other-archive-user' }); restored.updateItems(items());
+  assert.equal(restored.list(new URLSearchParams()).archived, 0);
+  restored.attach(origin, user); assert.equal(restored.archive(['c0'], false), 1);
+  assert.equal(restored.list(new URLSearchParams('downloadState=abnormal')).total, 1);
+  assert.throws(() => restored.archive(['foreign-collection']), /不属于/);
+});
+
+test('archive selection spans all filtered pages without moving downloaded files', async t => {
+  const dir = sandbox(t), queue = new Queue(new Store(dir), engineFor(dir));
+  queue.attach(origin, user); queue.updateItems(items()); queue.enqueue(['c0']); await idle(queue);
+  const ctx = queue.context(), job = ctx.state.jobs[items()[0].sourceId], file = queue.file(ctx, job, job.episodes[0]);
+  assert.equal(queue.list(new URLSearchParams('downloadState=downloaded'), true).total, 1);
+  assert.equal(queue.archiveMatching(new URLSearchParams('downloadState=downloaded')), 1);
+  assert.ok(fs.existsSync(file));
+  assert.equal(queue.list(new URLSearchParams('downloadState=undownloaded'), true).items.length, 20);
+  assert.equal(queue.archiveMatching(new URLSearchParams('downloadState=undownloaded')), 22);
+  assert.equal(queue.list(new URLSearchParams('downloadState=archived')).total, 23);
+  assert.equal(queue.archiveMatching(new URLSearchParams()), 0);
+});
+
+test('archive refuses queued and in-flight jobs even immediately after pause', async t => {
+  const dir = sandbox(t), engine = engineFor(dir); let release, started;
+  const ready = new Promise(resolve => started = resolve);
+  engine.episodes = async () => { started(); await new Promise(resolve => release = resolve); return [{ vid: '10000000000001', number: 1 }, { vid: '10000000000002', number: 2 }]; };
+  const queue = new Queue(new Store(dir), engine); queue.attach(origin, user); queue.updateItems(items(2)); queue.enqueue(['c0', 'c1']);
+  await ready;
+  assert.throws(() => queue.archive(['c1']), /暂停/);
+  queue.control('pause'); assert.throws(() => queue.archive(['c0']), /等待/);
+  assert.equal(queue.list(new URLSearchParams(), true).total, 1);
+  release(); await idle(queue); assert.equal(queue.archive(['c0', 'c1']), 2);
+});

@@ -77,6 +77,9 @@ export class Store {
     if (state.version !== 1 || state.account !== account) throw new Error('本地数据版本或账号不匹配');
     if (!state.jobs || typeof state.jobs !== 'object' || Array.isArray(state.jobs) || !Array.isArray(state.items)) throw new Error('本地任务记录结构无效');
     Object.setPrototypeOf(state.jobs, null);
+    state.archives ??= {};
+    if (typeof state.archives !== 'object' || Array.isArray(state.archives)) throw new Error('本地归档记录结构无效');
+    Object.setPrototypeOf(state.archives, null);
     for (const job of Object.values(state.jobs)) if (job.status === 'running' || job.status === 'queued') job.status = 'paused';
     const save = () => { inside(this.root, path.relative(this.root, file)); atomicJSON(file, state); };
     save();

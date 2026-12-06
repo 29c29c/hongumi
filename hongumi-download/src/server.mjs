@@ -70,6 +70,7 @@ export async function startServer({ root = ROOT, port = 49621, engine = new Engi
       if (req.method === 'GET' && url.pathname === '/api/state') return json(res, { user, origin, syncing, error: lastSyncError,
         ...(user ? queue.list(url.searchParams) : {}) });
       if (req.method === 'GET' && url.pathname === '/api/task') return json(res, queue.details(url.searchParams.get('sourceId')));
+      if (req.method === 'GET' && url.pathname === '/api/archive') return json(res, queue.list(url.searchParams, true));
       if (req.method !== 'POST') return json(res, { error: '未找到' }, 404);
       const data = await body(req);
       // Serialize login/sync/logout/enqueue so late responses never cross accounts.
@@ -97,6 +98,14 @@ export async function startServer({ root = ROOT, port = 49621, engine = new Engi
           catch (error) { if (error.status === 401) detach(); throw error; }
         }
         if (url.pathname === '/api/enqueue') return { count: queue.enqueue(data.ids) };
+        if (url.pathname === '/api/archive') {
+          if (data.archived !== undefined && typeof data.archived !== 'boolean') throw new Error('归档参数无效');
+          if (data.all === true) {
+            if (data.archived === false || !data.filter || typeof data.filter !== 'object' || Array.isArray(data.filter)) throw new Error('归档筛选参数无效');
+            return { count: queue.archiveMatching(new URLSearchParams({ q: String(data.filter.q || ''), downloadState: String(data.filter.downloadState || 'all') })) };
+          }
+          return { count: queue.archive(data.ids, data.archived !== false) };
+        }
         if (url.pathname === '/api/control') {
           if (data.sourceId !== undefined && (typeof data.sourceId !== 'string' || !/^[\w-]{1,160}$/.test(data.sourceId))) throw new Error('任务 ID 无效');
           queue.control(data.action, data.sourceId); return { ok: true };

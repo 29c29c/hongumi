@@ -42,26 +42,68 @@ export class Queue {
     }
     ctx.save();
   }
-  list(query) {
-    const ctx = this.context();
-    const all = ctx.state.items.map(item => {
-      const job = ctx.state.jobs[item.sourceId];
-      if (job) this.reconcile(ctx, job);
-      return { ...item, downloadStatus: job?.status || 'new', done: job?.done || 0,
+  isArchived(ctx, sourceId) { return Object.hasOwn(ctx.state.archives, sourceId); }
+  archiveEligible(ctx, item) {
+    const job = ctx.state.jobs[item.sourceId];
+    return !this.isArchived(ctx, item.sourceId) && (!job ||
+      (!['queued', 'running'].includes(job.status) && this.executing !== job));
+  }
+  entries(ctx) {
+    return ctx.state.items.map(item => {
+      const job = ctx.state.jobs[item.sourceId], archived = this.isArchived(ctx, item.sourceId);
+      if (job && !archived) this.reconcile(ctx, job);
+      const abnormal = !archived && job?.status !== 'done' && !!(job?.error ||
+        ['partial', 'failed'].includes(job?.status) || job?.episodes.some(ep => ep.status === 'failed' || ep.error));
+      return { ...item, downloadStatus: archived ? 'archived' : job?.status || 'new', done: job?.done || 0,
         total: job ? Math.max(job.episodes.length, job.expected) : item.episodeCount,
-        error: job?.error || null, folder: job ? path.join('downloads', ctx.state.folder, job.folder) : null };
+        error: archived ? null : job?.error || null, archivedAt: ctx.state.archives[item.sourceId]?.at || null,
+        downloadCategory: archived ? 'archived' : job?.status === 'done' ? 'downloaded' : abnormal ? 'abnormal' : 'undownloaded',
+        folder: job ? path.join('downloads', ctx.state.folder, job.folder) : null };
     });
+  }
+  matching(query, archiveCandidates = false) {
+    const ctx = this.context();
+    const all = this.entries(ctx);
     const q = (query.get('q') || '').trim().toLocaleLowerCase();
     const status = query.get('status') || 'ALL';
+    const downloadState = query.get('downloadState') || 'all';
+    if (!['all', 'downloaded', 'undownloaded', 'abnormal', 'archived'].includes(downloadState)) throw new Error('下载状态筛选无效');
     const filtered = all.filter(item => (!q || item.title.toLocaleLowerCase().includes(q)) &&
-      (status === 'ALL' || item.status === status) && !(query.get('hideDone') === '1' && item.downloadStatus === 'done'));
+      (status === 'ALL' || item.status === status) &&
+      (downloadState === 'all' || item.downloadCategory === downloadState ||
+        (archiveCandidates && downloadState === 'undownloaded' && item.downloadCategory === 'abnormal')) &&
+      (!archiveCandidates || this.archiveEligible(ctx, item)) &&
+      !(query.get('hideDone') === '1' && ['done', 'archived'].includes(item.downloadStatus)));
+    return { all, filtered };
+  }
+  list(query, archiveCandidates = false) {
+    const ctx = this.context(), { all, filtered } = this.matching(query, archiveCandidates);
     const pages = Math.max(1, Math.ceil(filtered.length / 20));
     const page = Math.max(1, Math.min(pages, Math.floor(Number(query.get('page')) || 1)));
     ctx.save();
     return { items: filtered.slice((page - 1) * 20, page * 20), page, pages, total: filtered.length,
       collectionTotal: all.length, completed: all.filter(i => i.downloadStatus === 'done').length,
+      archived: all.filter(i => i.downloadStatus === 'archived').length,
       active: Object.values(ctx.state.jobs).filter(j => ['running', 'queued'].includes(j.status)).length,
       syncedAt: ctx.state.syncedAt };
+  }
+  archive(ids, archived = true) {
+    const ctx = this.context();
+    if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string')) throw new Error('请选择要归档的短剧');
+    const items = [...new Set(ids)].map(id => ctx.state.items.find(item => item.id === id));
+    if (items.some(item => !item)) throw new Error('条目不属于当前收藏，请刷新');
+    if (archived && items.some(item => !this.isArchived(ctx, item.sourceId) && !this.archiveEligible(ctx, item)))
+      throw new Error('请先暂停相关任务，并等待正在下载的单集结束后再归档');
+    let count = 0;
+    for (const item of items) {
+      if (archived && !this.isArchived(ctx, item.sourceId)) { ctx.state.archives[item.sourceId] = { at: new Date().toISOString() }; count++; }
+      else if (!archived && this.isArchived(ctx, item.sourceId)) { delete ctx.state.archives[item.sourceId]; count++; }
+    }
+    ctx.save(); return count;
+  }
+  archiveMatching(query) {
+    const { filtered } = this.matching(query, true);
+    return filtered.length ? this.archive(filtered.map(item => item.id)) : 0;
   }
   enqueue(ids) {
     const ctx = this.context();
@@ -70,6 +112,7 @@ export class Queue {
     if (requested.some(item => !item)) throw new Error('选择中包含不属于当前收藏的条目，请刷新');
     let count = 0;
     for (const item of requested) {
+      if (this.isArchived(ctx, item.sourceId)) continue;
       if (!/^\d{10,30}$/.test(item.sourceId)) continue;
       let job = ctx.state.jobs[item.sourceId];
       if (!job) {
@@ -91,6 +134,7 @@ export class Queue {
     const jobs = sourceId ? [ctx.state.jobs[sourceId]].filter(Boolean) : Object.values(ctx.state.jobs);
     if (!['pause', 'cancel', 'resume'].includes(action)) throw new Error('未知任务操作');
     for (const job of jobs) {
+      if (this.isArchived(ctx, job.sourceId)) continue;
       if (action === 'pause' && ['queued', 'running'].includes(job.status)) job.status = 'paused';
       if (action === 'cancel' && job.status !== 'done') job.status = 'cancelled';
       if (action === 'resume' && !['done', 'queued', 'running'].includes(job.status) && (sourceId || job.status !== 'cancelled')) { job.status = 'queued'; job.error = null; }
@@ -109,10 +153,11 @@ export class Queue {
     try {
       while (this.current) {
         const ctx = this.current;
-        const job = Object.values(ctx.state.jobs).find(j => j.status === 'queued');
+        const job = Object.values(ctx.state.jobs).find(j => j.status === 'queued' && !this.isArchived(ctx, j.sourceId));
         if (!job) break;
         if (this.needsReset) { this.engine.reset?.(); this.needsReset = false; }
-        await this.run(ctx, job);
+        this.executing = job;
+        try { await this.run(ctx, job); } finally { this.executing = null; }
       }
     } catch (error) {
       const ctx = this.current;
