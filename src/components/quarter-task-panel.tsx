@@ -26,7 +26,7 @@ export default function QuarterTaskPanel({ initial }: { initial: Awaited<ReturnT
     <div className="quarter-table"><table><thead><tr><th>阶段</th><th>等待</th><th>处理</th><th>重试</th><th>成功</th><th>失败</th></tr></thead><tbody>
       {state.groups.map(g => <tr key={g.kind}><th>{labels[g.kind]}</th>{["pending", "running", "retry", "done", "failed"].map(k => <td key={k}>{String(g[k as keyof typeof g] ?? 0)}</td>)}</tr>)}
     </tbody></table></div>
-    <p className="muted">资料补全和续季发现是两个阶段。以下为当前队列，新增任务会改变总数；历史成功次数不等于已完成作品数。</p>
+    <p className="muted">资料补全和续季发现是两个阶段。订阅检查已结束记录保留 7 天（修复撤销所需的基线记录除外），成功／失败数按保留记录统计，不是累计作品数。以下最多展示 50 条待办／失败任务。</p>
     <details><summary>查看剩余／失败任务（最多 50 条）</summary>{state.items.length ? state.items.map(j => <article className="candidate-row" key={j.id}><strong>{j.title}</strong> · {labels[j.kind]} · {labels[j.state]}<p className="muted">阶段：{j.phase || "等待领取"}{j.state === "retry" ? ` · 下次重试：${new Date(j.nextAt).toLocaleString("zh-CN")}` : ""}{j.lockedUntil && Date.parse(j.lockedUntil) < Date.now() ? " · 租约过期，等待恢复" : ""}</p>{j.error && <p className="error">{j.error}</p>}</article>) : <p className="muted">暂无剩余任务。</p>}</details>
   </section>;
 }

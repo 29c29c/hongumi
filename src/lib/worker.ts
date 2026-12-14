@@ -5,17 +5,16 @@ import { scheduleCatalog } from "./novels";
 import { db } from "./db";
 import { discoverSeries } from "./catalog";
 import { deliverMail } from "./mail";
-import { scheduleSlot } from "./rules";
+import { maintainSubscriptionJobs, scheduleSubscriptionJobs } from "./subscription-jobs";
 import { quarterHeartbeat, quarterControl, QuarterPausedError, withQuarterTask } from "./quarter-control";
 export async function tick() {
   await quarterHeartbeat();
+  await maintainSubscriptionJobs();
+  await scheduleSubscriptionJobs();
   await scheduleCoverArchives();
   await scheduleHongguoSeasonSync();
   await deliverMail();
   await scheduleCatalog();
-  const slot = scheduleSlot();
-  const series = await db.series.findMany({ where: { mergedIntoId: null, subscriptions: { some: {} } }, select: { id: true } });
-  await db.jobRun.createMany({ data: series.map(s => ({ key: `seasons:${slot}:${s.id}` })), skipDuplicates: true });
   const outcomes = new Map<string, string | null>();
   for (let i = 0; i < 50 && !(await quarterControl()).paused; i++) {
     const token = `RUNNING:${randomUUID()}`;

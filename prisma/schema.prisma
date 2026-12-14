@@ -231,6 +231,7 @@ model JobRun {
   status String @default("PENDING")
   lockedUntil DateTime?
   phase String @default("")
+  @@index([finishedAt])
 }
 
 model Novel {
@@ -339,6 +340,7 @@ model QuarterControl {
   id String @id @default("global")
   paused Boolean @default(true)
   heartbeatAt DateTime?
+  jobMaintenanceAt DateTime?
   updatedAt DateTime @updatedAt
 }
 

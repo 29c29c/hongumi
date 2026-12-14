@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { db } from "./db";
+import { Prisma } from "@prisma/client";
 export class QuarterPausedError extends Error {
   constructor() { super("后台季度任务已暂停，保留进度等待继续"); }
 }
@@ -39,34 +40,49 @@ export async function withQuarterTask<T>(c: Context, run: () => Promise<T>) {
   });
 }
 export async function quarterTaskState() {
-  const [control, catalog, subscriptions, missing] = await Promise.all([
+  const now = new Date();
+  // Normalize both queues inside PostgreSQL. Only bounded detail rows cross
+  // into the application; aggregates include all retained history.
+  const tasks = Prisma.sql`WITH raw AS (
+    SELECT id, "sourceId", '' AS "seriesId", kind, status, "availableAt", attempts,
+      NULL::timestamp AS "finishedAt", error, "lockedUntil", phase, "createdAt" AS "queuedAt"
+    FROM "CatalogJob" WHERE kind IN ('season-sync', 'season-discovery')
+    UNION ALL
+    SELECT key, '', regexp_replace(key, '^.*:', ''),
+      CASE WHEN key LIKE 'seasons:%' THEN 'subscription' ELSE 'baseline' END,
+      status, "availableAt", attempts, "finishedAt", error, "lockedUntil", phase, "startedAt"
+    FROM "JobRun" WHERE key LIKE 'seasons:%' OR key LIKE 'auto-baseline:%'
+  ), tasks AS (
+    SELECT *, CASE
+      WHEN status LIKE 'RUNNING:%' AND "lockedUntil" > ${now} THEN 'running'
+      WHEN "finishedAt" IS NOT NULL THEN CASE WHEN error IS NOT NULL AND error <> '' AND attempts >= 3 THEN 'failed' ELSE 'done' END
+      WHEN status = 'DONE' THEN 'done' WHEN status = 'FAILED' THEN 'failed'
+      WHEN "availableAt" > ${now} THEN 'retry' ELSE 'pending' END AS state
+    FROM raw
+  )`;
+  type Task = { id: string; sourceId: string; seriesId: string; kind: string; state: string; phase: string; error: string | null; availableAt: Date; lockedUntil: Date | null };
+  const [control, counts, details, missing] = await Promise.all([
     quarterControl(),
-    db.catalogJob.findMany({ where: { kind: { in: quarterKinds } }, orderBy: { createdAt: "asc" } }),
-    db.jobRun.findMany({ where: { OR: [{ key: { startsWith: "seasons:" } }, { key: { startsWith: "auto-baseline:" } }] }, orderBy: { startedAt: "asc" } }),
+    db.$queryRaw<{ kind: string; state: string; count: bigint }[]>(Prisma.sql`${tasks} SELECT kind, state, COUNT(*) AS count FROM tasks GROUP BY kind, state`),
+    db.$queryRaw<Task[]>(Prisma.sql`${tasks} SELECT * FROM tasks WHERE state <> 'done' ORDER BY (state = 'running') DESC, "queuedAt", id LIMIT 50`),
     db.$queryRaw<{ count: bigint }[]>`SELECT COUNT(DISTINCT s."sourceId") AS count FROM "HongguoImportItem" i JOIN "HongguoJob" b ON b.id=i."jobId" AND b.kind='IMPORT' JOIN "Season" s ON s.id=i."seasonId" AND s."sourceId"=i."sourceId" WHERE i.status IN ('DONE','EXISTS') AND NOT EXISTS (SELECT 1 FROM "CatalogJob" j WHERE j.key='season-sync:' || s."sourceId" || '::manual') AND NOT EXISTS (SELECT 1 FROM "CatalogBlock" c WHERE c.kind='season' AND c."sourceId"=s."sourceId")`,
   ]);
-  const now = Date.now();
-  function state(status: string, availableAt: Date, attempts: number, finished?: Date | null, error?: string | null, lockedUntil?: Date | null) {
-    if (status.startsWith("RUNNING:") && lockedUntil && lockedUntil.getTime() > now) return "running";
-    if (finished) return error && attempts >= 3 ? "failed" : "done";
-    if (status === "DONE") return "done";
-    if (status === "FAILED") return "failed";
-    return availableAt.getTime() > now ? "retry" : "pending";
-  }
-  const rows = [
-    ...catalog.map(j => ({ id: j.id, sourceId: j.sourceId, seriesId: "", kind: j.kind, state: state(j.status, j.availableAt, j.attempts, undefined, undefined, j.lockedUntil), phase: j.phase, error: j.error, nextAt: j.availableAt.toISOString(), lockedUntil: j.lockedUntil?.toISOString() })),
-    ...subscriptions.map(j => ({ id: j.key, sourceId: "", seriesId: j.key.split(":").at(-1)!, kind: j.key.startsWith("seasons:") ? "subscription" : "baseline", state: state(j.status, j.availableAt, j.attempts, j.finishedAt, j.error, j.lockedUntil), phase: j.phase, error: j.error, nextAt: j.availableAt.toISOString(), lockedUntil: j.lockedUntil?.toISOString() })),
-  ];
   const [seasons, series] = await Promise.all([
-    db.season.findMany({ where: { sourceId: { in: [...new Set(rows.map(r => r.sourceId).filter(Boolean))] } }, select: { sourceId: true, title: true } }),
-    db.series.findMany({ where: { id: { in: [...new Set(rows.map(r => r.seriesId).filter(Boolean))] } }, select: { id: true, title: true } }),
+    db.season.findMany({ where: { sourceId: { in: [...new Set(details.map(r => r.sourceId).filter(Boolean))] } }, select: { sourceId: true, title: true } }),
+    db.series.findMany({ where: { id: { in: [...new Set(details.map(r => r.seriesId).filter(Boolean))] } }, select: { id: true, title: true } }),
   ]);
   const titles = new Map([...seasons.map(s => [s.sourceId, s.title] as const), ...series.map(s => [s.id, s.title] as const)]);
-  const running = rows.filter(r => r.state === "running").length;
+  const running = counts.filter(r => r.state === "running").reduce((sum, r) => sum + Number(r.count), 0);
   const heartbeatAt = control.heartbeatAt?.toISOString() ?? null;
-  const workerAlive = !!heartbeatAt && now - Date.parse(heartbeatAt) < 90000;
+  const workerAlive = !!heartbeatAt && now.getTime() - Date.parse(heartbeatAt) < 90000;
   return { paused: control.paused, heartbeatAt, workerAlive, status: !workerAlive ? "worker 无心跳" : control.paused ? (running ? "暂停中" : "已暂停") : "运行中", unscheduled: Number(missing[0]?.count || 0),
-    groups: ["season-sync", "season-discovery", "subscription", "baseline"].map(kind => { const list = rows.filter(r => r.kind === kind); return { kind, total: list.length, ...Object.fromEntries(["pending", "running", "retry", "done", "failed"].map(s => [s, list.filter(r => r.state === s).length])) }; }),
-    items: rows.filter(r => r.state !== "done").sort((a, b) => Number(b.state === "running") - Number(a.state === "running")).slice(0, 50).map(r => ({ ...r, title: titles.get(r.sourceId || r.seriesId) || r.sourceId || r.seriesId })),
+    groups: ["season-sync", "season-discovery", "subscription", "baseline"].map(kind => {
+      const list = counts.filter(r => r.kind === kind);
+      const count = (state: string) => Number(list.find(r => r.state === state)?.count ?? 0);
+      return { kind, total: list.reduce((sum, r) => sum + Number(r.count), 0),
+        pending: count("pending"), running: count("running"), retry: count("retry"), done: count("done"), failed: count("failed") };
+    }),
+    items: details.map(r => ({ id: r.id, sourceId: r.sourceId, seriesId: r.seriesId, kind: r.kind, state: r.state, phase: r.phase, error: r.error,
+      nextAt: r.availableAt.toISOString(), lockedUntil: r.lockedUntil?.toISOString(), title: titles.get(r.sourceId || r.seriesId) || r.sourceId || r.seriesId })),
   };
 }
