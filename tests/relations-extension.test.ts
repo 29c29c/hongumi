@@ -81,7 +81,7 @@ module.exports = { resolve, parseLanding };
     );
     writeFileSync(
       join(dir, "server/src/server.js"),
-      "    if (method === 'GET' && pathname === '/seasons') {}",
+      "    if (method === 'GET' && pathname === '/seasons') {}\n      const searchOff = intParam(q, 'offset', 0);",
     );
     const apply = () => {
       const result = spawnSync(

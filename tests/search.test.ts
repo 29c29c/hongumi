@@ -182,3 +182,50 @@ test("App 补查无响应时在搜索总预算内结束并保留官网结果", a
     } finally { clearInterval(keepAlive); }
   });
 });
+
+test("官网 444 后暂停拆词和重复请求，未收录的剧集使用独立游标翻页", async () => {
+  const seen: URL[] = [];
+  await withSearchMock("denied-drama", async input => {
+    const url = new URL(String(input));
+    seen.push(url);
+    if (url.pathname === "/api/search/result") return new Response("", { status: 444 });
+    assert.equal(url.searchParams.get("tab"), "drama");
+    const first = url.searchParams.get("offset") === "0";
+    return Response.json({
+      tab: "drama", has_more: first, next_offset: first ? 10 : 0,
+      results: [first ? row("7687554845137456190", heart) : row("7691987778397015064", heart + "第二季")],
+    });
+  }, async () => {
+    const first = await searchSource(heart);
+    assert.equal(first.provider, "drama");
+    assert.equal(first.items[0].title, heart);
+    assert.equal(first.nextOffset, 10);
+    const second = await searchSource(heart, first.nextOffset, first.provider);
+    assert.equal(second.items[0].title, heart + "第二季");
+    await searchSource(base);
+    assert.deepEqual(seen.map(u => u.pathname), ["/api/search/result", "/search", "/search", "/search"]);
+    assert.equal(seen[2].searchParams.get("offset"), "10");
+  });
+});
+
+test("剧集分类空缺可回退综合搜索，限流、授权失败或续页过期不再发请求", async () => {
+  const tabs: (string | null)[] = [];
+  await withSearchMock("drama-fallback", async input => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/search/result") return new Response("", { status: 444 });
+    const tab = url.searchParams.get("tab");
+    tabs.push(tab);
+    if (!tab) return Response.json({ results: [row("7670452458404989976", base)] });
+    const status = Number(url.searchParams.get("q"));
+    if (status === 502) return Response.json({ safe_response: { device_id_rejected: true } }, { status });
+    if (status) return new Response("", { status });
+    return Response.json({ tab, results: [] });
+  }, async () => {
+    assert.equal((await searchSource(base)).provider, "app");
+    assert.deepEqual(tabs, ["drama", null]);
+    await assert.rejects(searchSource("502"), /限流/);
+    await assert.rejects(searchSource("401"), /401/);
+    await assert.rejects(searchSource("410", 10, "drama"), /过期/);
+    assert.deepEqual(tabs.slice(2), ["drama", "drama", "drama"]);
+  });
+});

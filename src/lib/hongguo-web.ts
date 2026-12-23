@@ -7,6 +7,7 @@ export type WebSearchPage = {
 };
 const cache = new Map<string, { expires: number; page: WebSearchPage }>();
 const pending = new Map<string, Promise<WebSearchPage>>();
+let denied: { origin: string; until: number; status: number } | undefined;
 
 // The current official site renders a client shell; its searchList comes from
 // this JSON endpoint, not from /search/{query}'s HTML.
@@ -19,6 +20,8 @@ export async function searchOfficialPage(query: string, offset: number, signal: 
   const key = url.href;
   const hit = cache.get(key);
   if (hit && hit.expires > Date.now()) return hit.page;
+  if (denied?.origin === url.origin && denied.until > Date.now())
+    throw new Error(`官网搜索 HTTP ${denied.status}`);
   let work = pending.get(key);
   if (!work) {
     work = (async () => {
@@ -34,7 +37,15 @@ export async function searchOfficialPage(query: string, offset: number, signal: 
         cache: "no-store",
         signal: AbortSignal.timeout(2500),
       });
-      if (!response.ok) throw new Error(`官网搜索 HTTP ${response.status}`);
+      if (!response.ok) {
+        // Do not send keyword variants to an endpoint refusing requests.
+        if ([401, 403, 429, 444].includes(response.status)) {
+          const retry = response.headers.get("retry-after") || "";
+          const until = /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry);
+          denied = { origin: url.origin, until: Math.max(Date.now() + 60000, until || 0), status: response.status };
+        }
+        throw new Error(`官网搜索 HTTP ${response.status}`);
+      }
       const data = await response.json();
       if (!Array.isArray(data.searchList)) throw new Error("官网搜索响应格式异常");
       const items = new Map<string, SourceSeason>();

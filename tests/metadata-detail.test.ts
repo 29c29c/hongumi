@@ -184,3 +184,69 @@ test("明确的下架码 101001 输出 UNAVAILABLE，未知业务码和网络错
     (error) => error === risk,
   );
 });
+
+test("剧集分类独立翻页，不等待凑满十条，保留长 ID 和服务端游标", async () => {
+  const { createRequire } = await import("node:module");
+  const cache = new Map<string, unknown>();
+  const calls: Record<string, string>[] = [];
+  const api = {} as { search: (q: string, offset: number) => Promise<any> };
+  const row = { series_id: sid, title: "剧集测试", episode_cnt: 120 };
+  const tab = {
+    tab_type: 29, next_offset: 10, has_more: true,
+    passback: "opaque", search_id: "search-id",
+    data: [
+      { book_id: "7670452458404989976", title: "小说" },
+      { video_data: [row, row, { ...row, series_id: undefined, vid: sid }] },
+    ],
+  };
+  const response = {
+    code: 0,
+    search_tabs: [{ tab_type: 11, data: [] }, tab],
+  };
+  const modules: Record<string, unknown> = {
+    "./hongumi-search.cjs": createRequire(import.meta.url)("../upstream/metadata-search.cjs"),
+    "./playback-device": { getPlaybackDevice: async () => ({}) },
+    "../core/pure-sign": {
+      signPlaybackV5(url: string, params: Record<string, string>) {
+        calls.push(params);
+        return { url, headers: {} };
+      },
+    },
+    "../core/safeguards": {
+      cacheKey: (...parts: string[]) => parts.join(":"),
+      cacheGet: (key: string) => cache.get(key),
+      cacheSet: (key: string, value: unknown) => cache.set(key, value),
+      throttle: () => ({ wait: async () => {} }),
+      checkResponse() {},
+      RiskControlError: class extends Error {},
+    },
+    "../util/http": {
+      async send(request: any) {
+        assert.equal(request.url, "https://reading.snssdk.com/reading/bookapi/search/tab/v");
+        assert.equal(request.method, "GET");
+        assert.equal(request.followRedirect, false);
+        return { status: 200, text: () => JSON.stringify(response).replaceAll('"' + sid + '"', sid) };
+      },
+    },
+  };
+  runInNewContext(readFileSync(new URL("../upstream/metadata-detail.cjs", import.meta.url), "utf8"), {
+    exports: api, require: (path: string) => modules[path], Buffer,
+  });
+  const [page, duplicate] = await Promise.all([api.search("剧集测试", 0), api.search("剧集测试", 0)]);
+  assert.equal(page, duplicate);
+  assert.equal(page, await api.search("剧集测试", 0));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].tab_type, "29");
+  assert.equal(page.results.length, 1);
+  assert.equal(page.results[0].series_id, sid);
+  assert.equal(page.next_offset, 10);
+  assert.equal(page.has_more, true);
+  assert.ok(!JSON.stringify(page).includes("opaque"));
+  assert.equal(await api.search("不同剧名", 10), null);
+  await assert.rejects(api.search("剧集测试", 10), /游标/);
+  assert.equal(calls[1].passback, "opaque");
+  assert.equal(calls[1].search_id, "search-id");
+  assert.equal(calls[1].offset, "10");
+  tab.has_more = false;
+  assert.equal((await api.search("剧集测试", 10)).has_more, false);
+});

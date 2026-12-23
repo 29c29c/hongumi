@@ -90,7 +90,8 @@ async function request(
       let code: SourceReadError["code"] = res.status === 429 ? "RATE" : "HTTP";
       try {
         const body=await res.json(),safe=body?.safe_response;
-        if(safe?.known_risk_code===true || safe?.risk_keyword===true)code="RATE";
+        if (safe?.known_risk_code === true || safe?.risk_keyword === true || safe?.device_id_rejected === true)
+          code = "RATE";
         else if(["FORMAT","INCOMPLETE","MISMATCH","UNAVAILABLE"].includes(safe?.metadata_error))code=safe.metadata_error;
       } catch {}
       throw new SourceReadError(code,`红果数据服务暂不可用：HTTP ${res.status}`,res.status);
@@ -105,17 +106,36 @@ async function request(
   }
 }
 export async function searchSourcePage(q: string, offset = 0, signal?: AbortSignal, limit = 20) {
+  return readAppPage(q, offset, signal, limit, false);
+}
+async function readAppPage(q: string, offset: number, signal: AbortSignal | undefined, limit: number, drama: boolean) {
   const data = await request("/search", {
     q,
     offset: String(offset),
     limit: String(limit),
+    ...(drama ? { tab: "drama" } : {}),
   }, signal);
-  if (!Array.isArray(data.results)) throw new Error("红果搜索响应格式异常");
+  // Older data services ignore tab and return the original general-search cursor.
+  if (!Array.isArray(data.results) || (drama && offset && data.tab !== "drama"))
+    throw new Error("红果搜索响应格式异常");
   return {
+    provider: data.tab === "drama" ? "drama" : "app",
     items: data.results.map(sourceItem),
     hasMore: data.has_more === true,
     nextOffset: integer(data.next_offset),
   };
+}
+async function interactiveAppPage(q: string, signal: AbortSignal) {
+  try {
+    const page = await readAppPage(q, 0, signal, 10, true);
+    if (page.provider === "app" || page.items.length) return page;
+  } catch (error) {
+    if (signal.aborted || !(error instanceof SourceReadError) ||
+        error.code === "RATE" || error.status !== 502) throw error;
+  }
+  // Only a missing/empty drama tab or a temporary gateway failure warrants
+  // general search. Do not retry an access denial, rate limit or continuation.
+  return searchSourcePage(q, 0, signal, 10);
 }
 export async function detailSource(id: string, options: { skipIdentity?: boolean } = {}): Promise<SourceDetail> {
   sourceId.parse(id);
@@ -245,9 +265,16 @@ export async function searchSource(q: string, offset = 0, requestedProvider?: st
   // A single total budget includes all optional recovery requests.
   const signal = AbortSignal.timeout(6500);
   if (offset !== 0) {
-    const provider = requestedProvider === "web" ? "web" : "app";
-    const page = provider === "web" ? await searchOfficialPage(q, offset, signal) : await searchSourcePage(q, offset, signal);
-    return { ...page, provider, warning: "" };
+    if (requestedProvider === "web")
+      return { ...await searchOfficialPage(q, offset, signal), provider: "web", warning: "" };
+    try {
+      const page = await readAppPage(q, offset, signal, 20, requestedProvider === "drama");
+      return { ...page, warning: "" };
+    } catch (error) {
+      if (error instanceof SourceReadError && error.status === 410)
+        throw new Error("搜索分页已过期，请回到第一页重新搜索");
+      throw error;
+    }
   }
   const errors: unknown[] = [];
   let page: { items: SourceSeason[]; hasMore: boolean; nextOffset: number } | undefined;
@@ -256,8 +283,7 @@ export async function searchSource(q: string, offset = 0, requestedProvider?: st
   const items = new Map(page?.items.map((x) => [x.sourceId, x]) || []);
   const hasMatch = () => [...items.values()].some((item) => titleRelevance(q, item.title));
   const base = relationBase(q);
-  // Only missing titles and explicit season aliases need extra queries. At most
-  // two web variants + one App request run together, with no subsequent waves.
+  // At most two web variants run alongside the interactive App search.
   const variants = !hasMatch()
     ? [...new Set([base, ...base.split(/[:：]|之/).filter((part) => normalize(part).length >= 4), `${base}第`])].filter((x) => x !== q).slice(0, 2)
     : base !== q ? [base] : [];
@@ -265,11 +291,12 @@ export async function searchSource(q: string, offset = 0, requestedProvider?: st
     const result = await searchOfficialPage(query, 0, signal);
     return { result, provider: "web", variant: true };
   });
-  if (!hasMatch()) jobs.push((async () => ({ result: await searchSourcePage(q, 0, signal, 10), provider: "app", variant: false }))());
+  if (!hasMatch()) jobs.push(interactiveAppPage(q, signal).then(result =>
+    ({ result, provider: result.provider, variant: false })));
   const recovered = await Promise.allSettled(jobs);
   // Only the original query owns its continuation. A recovered keyword may
   // supply matches, but its cursor must never paginate the original query.
-  if (!page) {
+  if (!page?.items.length) {
     const original = recovered.find((r) => r.status === "fulfilled" && !r.value.variant);
     if (original?.status === "fulfilled") {
       page = original.value.result;
@@ -285,7 +312,12 @@ export async function searchSource(q: string, offset = 0, requestedProvider?: st
     for (const item of result.value.result.items)
       if (!result.value.variant || titleRelevance(q, item.title)) items.set(item.sourceId, item);
   }
-  if (!page) throw errors[0] || new Error("搜索暂不可用");
+  if (!page || (!items.size && errors.length)) {
+    const appError = errors.find(e => e instanceof SourceReadError);
+    if (appError?.code === "RATE") throw new Error("红果搜索暂时限流");
+    if (signal.aborted) throw new Error("红果搜索超时");
+    throw appError || new Error("红果搜索暂不可用");
+  }
   return {
     ...page,
     provider,
@@ -293,7 +325,7 @@ export async function searchSource(q: string, offset = 0, requestedProvider?: st
       titleRelevance(q, b.title) - titleRelevance(q, a.title) ||
       (titleRelevance(q, a.title) && titleRelevance(q, b.title)
         ? (a.identity?.index || parseSeason(a.title).number) - (b.identity?.index || parseSeason(b.title).number) : 0)),
-    warning: !hasMatch() ? "暂未找到匹配剧名，以下是上游返回的推荐结果。" : errors.length ? "部分来源暂不可用，已显示可用结果。" : "",
+    warning: !items.size ? "" : !hasMatch() ? "暂未找到匹配剧名，以下是上游返回的推荐结果。" : errors.length ? "部分来源暂不可用，已显示可用结果。" : "",
   };
 }
 

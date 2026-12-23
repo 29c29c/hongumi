@@ -119,6 +119,19 @@ module.exports = { getPlaybackDevice, resetPlaybackDevice, hongumiAccountRegistr
 
 // Current complete metadata endpoint with one cached registered anonymous device.
 fs.copyFileSync(path.join(__dirname,"metadata-detail.cjs"),path.join(root,"server/src/service/hongumi-metadata-detail.cjs"));
+patch("server/src/server.js", "hongumi-drama-search", s => s.replace(
+  "      const searchOff = intParam(q, 'offset', 0);",
+  `      const searchOff = intParam(q, 'offset', 0);
+      // hongumi-drama-search: one native page, separate from general search.
+      if (q.tab === 'drama') {
+        if (query.length > 120 || searchOff < 0 || searchOff > 10000) {
+          Res.fail(req, res, 400, '搜索参数无效'); return;
+        }
+        const page = await require('./service/hongumi-metadata-detail.cjs').search(query, searchOff);
+        if (!page) { Res.fail(req, res, 410, '搜索分页已过期'); return; }
+        Res.json(req, res, 200, page); return;
+      }`
+));
 patch("server/src/service/client.js","hongumi-complete-episodes-v2",s=>{
   const start=s.indexOf("async function fetchAppEpisodes(sid) {");
   const end=s.indexOf("\n/** 取单剧元信息",start);

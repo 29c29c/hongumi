@@ -4,7 +4,8 @@ const Device = require("./playback-device");
 const Sign = require("../core/pure-sign");
 const Http = require("../util/http");
 const Safeguards = require("../core/safeguards");
-const API = "https://reading.snssdk.com/novel/player/video_detail/v1/";
+const DETAIL = "https://reading.snssdk.com/novel/player/video_detail/v1/";
+const SEARCH = "https://reading.snssdk.com/reading/bookapi/search/tab/v";
 const pending = new Map();
 let blockedUntil = 0,
   lastRisk = null;
@@ -33,22 +34,22 @@ function invalid(code, message) {
   error.safeResponse = { metadata_error: code };
   return error;
 }
-async function request(sid) {
+async function request(endpoint, params, body) {
   const identity = await Device.getPlaybackDevice();
   await Safeguards.throttle().wait();
-  const now = Date.now(),
-    body = Buffer.from(JSON.stringify({ series_id: sid }));
+  if (lastRisk && Date.now() < blockedUntil) throw lastRisk;
+  const now = Date.now();
   const signed = Sign.signPlaybackV5(
-    API,
-    { ...BASE, ...identity, ts: String(Math.floor(now / 1000)) },
+    endpoint,
+    { ...BASE, ...identity, ...params, ts: String(Math.floor(now / 1000)) },
     body,
     now,
   );
   const response = await Http.send({
     url: signed.url,
-    method: "POST",
+    method: body ? "POST" : "GET",
     body,
-    timeoutMs: 15000,
+    timeoutMs: endpoint === SEARCH ? 4500 : 15000,
     followRedirect: false,
     headers: {
       ...signed.headers,
@@ -71,7 +72,7 @@ async function request(sid) {
     error.safeResponse = { known_risk_code: true };
     throw error;
   }
-  if ([401, 403].includes(response.status))
+  if ([401, 403, 444].includes(response.status))
     throw new Safeguards.AuthExpiredError(
       "公开资料接口拒绝访问，请检查数据服务环境",
     );
@@ -88,6 +89,10 @@ async function request(sid) {
     ),
   );
   Safeguards.checkResponse(raw);
+  return raw;
+}
+async function detail(sid) {
+  const raw = await request(DETAIL, {}, Buffer.from(JSON.stringify({ series_id: sid })));
   // Verified public metadata response: HTTP 200, code 101001, "该剧集已下架".
   // Keep risk/auth checks above this classification; unknown errors still fail.
   if (Number(raw.code) === 101001)
@@ -130,13 +135,11 @@ async function request(sid) {
   }
   return vd;
 }
-exports.read = function (sid) {
-  if (typeof sid !== "string" || !/^\d{8,24}$/.test(sid))
-    return Promise.reject(new Error("Invalid source ID"));
+function shared(key, load) {
   if (lastRisk && Date.now() < blockedUntil) return Promise.reject(lastRisk);
-  let work = pending.get(sid);
+  let work = pending.get(key);
   if (!work) {
-    work = request(sid).catch((error) => {
+    work = load().catch((error) => {
       if (error instanceof Safeguards.RiskControlError) {
         lastRisk = error;
         blockedUntil =
@@ -144,8 +147,36 @@ exports.read = function (sid) {
       }
       throw error;
     });
-    pending.set(sid, work);
-    void work.finally(() => pending.delete(sid)).catch(() => {});
+    pending.set(key, work);
+    void work.finally(() => pending.delete(key)).catch(() => {});
   }
   return work;
+}
+exports.read = function (sid) {
+  if (typeof sid !== "string" || !/^\d{8,24}$/.test(sid))
+    return Promise.reject(new Error("Invalid source ID"));
+  return shared(sid, () => detail(sid));
+};
+
+// The drama tab returns a complete upstream page even when it has fewer
+// than ten rows. Keep its opaque continuation on the server.
+exports.search = async function (query, offset) {
+  const cursorKey = (n) => Safeguards.cacheKey("drama-cursor", n, query);
+  const cursor = offset ? Safeguards.cacheGet(cursorKey(offset)) : {};
+  if (!cursor) return null;
+  const key = Safeguards.cacheKey("drama-page", JSON.stringify([query, offset, cursor]));
+  const cached = Safeguards.cacheGet(key);
+  if (cached) return cached;
+  return shared(key, async () => {
+    const raw = await request(SEARCH, {
+      query, offset: String(offset), count: "0", tab_type: "29", tab_name: "feed",
+      search_source: "1", use_correct: "false", use_lynx: "false",
+      user_is_login: "0", bookshelf_search_plan: "4", bookstore_tab: "16",
+      is_first_enter_search: String(offset === 0), ...cursor,
+    }, null);
+    const { page, next } = require("./hongumi-search.cjs").parseDramaTab(raw, offset);
+    if (page.has_more) Safeguards.cacheSet(cursorKey(page.next_offset), next, 600);
+    if (page.results.length) Safeguards.cacheSet(key, page, 30);
+    return page;
+  });
 };

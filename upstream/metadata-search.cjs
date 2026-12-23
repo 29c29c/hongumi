@@ -35,4 +35,42 @@ function sameSeasonTitle(a, b, parseSeason, normalizeTitle) {
   const x = parseSeason(a), y = parseSeason(b);
   return normalizeTitle(x.base) === normalizeTitle(y.base) && x.season === y.season;
 }
-module.exports = { searchItems, sameSeasonTitle };
+
+function parseDramaTab(raw, offset) {
+  const tab = Array.isArray(raw?.search_tabs)
+    && raw.search_tabs.find(t => Number(t?.tab_type) === 29);
+  if (Number(raw?.code) !== 0 || !Array.isArray(tab?.data))
+    throw new Error("红果未返回剧集分类");
+  const items = new Map();
+  for (const cell of tab.data) {
+    const videos = cell?.video_data;
+    for (const video of Array.isArray(videos) ? videos : [videos]) {
+      const detail = video?.video_detail;
+      const id = detail?.series_id_str || video?.series_id || detail?.series_id;
+      const title = detail?.series_title || video?.title;
+      const count = Number(detail?.episode_cnt || video?.episode_cnt);
+      if (typeof id !== "string" || !/^\d{8,24}$/.test(id) ||
+          typeof title !== "string" || !title.trim() ||
+          !Number.isSafeInteger(count) || count < 1 || count > 10000) continue;
+      items.set(id, {
+        series_id: id, title: title.trim(), episode_cnt: count,
+        cover: detail?.series_cover || video.cover || "",
+        copyright: video.copyright || detail?.copyright || "",
+        abstract: detail?.series_intro || video.series_intro || "",
+      });
+    }
+  }
+  if (tab.data.length && !items.size) throw new Error("红果剧集数据格式异常");
+  const more = tab.has_more === true;
+  const nextOffset = Number(tab.next_offset);
+  if (more && (!Number.isSafeInteger(nextOffset) || nextOffset <= offset))
+    throw new Error("红果剧集游标未前进");
+  const next = {};
+  if (tab.passback) next.passback = String(tab.passback);
+  if (tab.search_id) next.search_id = String(tab.search_id);
+  return {
+    page: { tab: "drama", results: [...items.values()], has_more: more, next_offset: more ? nextOffset : 0 },
+    next,
+  };
+}
+module.exports = { searchItems, sameSeasonTitle, parseDramaTab };
