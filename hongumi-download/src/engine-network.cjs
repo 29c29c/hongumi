@@ -54,7 +54,7 @@ async function send(input, redirects = 0) {
   const encoding = result.headers['content-encoding'];
   const decode = { gzip: zlib.gunzipSync, deflate: zlib.inflateSync, br: zlib.brotliDecompressSync }[encoding];
   if (decode) { result.body = decode(result.body, { maxOutputLength: 16 * 1024 * 1024 }); delete result.headers['content-encoding']; delete result.headers['content-length']; }
-  if ([401, 403, 429].includes(result.status)) {
+  if ([401, 403, 429, 444].includes(result.status)) {
     blocked = true;
     throw Object.assign(new Error(`上游 HTTP ${result.status}，已暂停下载`), { code: 'UPSTREAM_BLOCKED' });
   }

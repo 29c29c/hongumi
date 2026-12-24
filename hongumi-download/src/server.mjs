@@ -8,7 +8,7 @@ import { Website } from './website.mjs';
 import { Engine } from './engine.mjs';
 import { Queue } from './queue.mjs';
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
-const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 export async function startServer({ root = ROOT, port = 49621, engine = new Engine(root), websiteFactory = origin => new Website(origin), lock = true } = {}) {
   const store = new Store(root);
@@ -67,6 +67,21 @@ export async function startServer({ root = ROOT, port = 49621, engine = new Engi
         return json(res, { error: '本地会话已失效，请刷新页面' }, 403);
       if (req.method === 'POST' && (req.headers.origin !== base || !req.headers['content-type']?.startsWith('application/json')))
         return json(res, { error: '来源或请求格式无效' }, 403);
+      if (req.method === 'GET' && url.pathname === '/api/cover') {
+        if (!website || !user) return json(res, { error: '请先登录' }, 401);
+        const client = website;
+        const id = url.searchParams.get('id');
+        const item = queue.context().state.items.find(row => row.id === id);
+        if (!item) { res.writeHead(404); return res.end(); }
+        const abort = new AbortController();
+        res.once('close', () => abort.abort());
+        let image;
+        try { image = await client.cover(item.cover, abort.signal); }
+        catch { res.writeHead(502); return res.end(); }
+        if (website !== client || !image) { res.writeHead(404); return res.end(); }
+        res.writeHead(200, { 'Content-Type': image.mime, 'Content-Length': image.bytes.length });
+        return res.end(image.bytes);
+      }
       if (req.method === 'GET' && url.pathname === '/api/state') return json(res, { user, origin, syncing, error: lastSyncError,
         ...(user ? queue.list(url.searchParams) : {}) });
       if (req.method === 'GET' && url.pathname === '/api/task') return json(res, queue.details(url.searchParams.get('sourceId')));

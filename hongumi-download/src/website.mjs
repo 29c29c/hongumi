@@ -1,3 +1,28 @@
+import { createHash } from 'node:crypto';
+
+// This matches the website's coverKey. Never fetch a URL supplied by a row.
+export function archiveId(cover) {
+  if (typeof cover !== 'string') return null;
+  if (/^https:\/\//i.test(cover)) return createHash('sha256').update(cover).digest('hex');
+  return /^\/api\/covers\/([0-9a-f]{64})(?:\?local=1)?$/.exec(cover)?.[1] || null;
+}
+
+async function readLimited(res, limit) {
+  if (Number(res.headers.get('content-length')) > limit || !res.body) {
+    await res.body?.cancel();
+    throw new Error('网站响应为空或过大');
+  }
+  const reader = res.body.getReader(); let bytes = 0; const chunks = [];
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    bytes += value.length;
+    if (bytes > limit) { await reader.cancel(); throw new Error('网站响应过大'); }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks);
+}
+
 export function websiteOrigin(value) {
   let u;
   try { u = new URL(value); } catch { throw new Error('请输入完整的网站地址'); }
@@ -16,13 +41,9 @@ export class Website {
           ...(body ? { Origin: this.origin, 'Content-Type': 'application/json' } : {}) },
         body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(20000) });
     } catch { throw new Error('网站连接失败，请检查地址、网络及 HTTPS 证书'); }
-    const length = Number(res.headers.get('content-length') || 0);
-    if (length > 2 * 1024 * 1024) throw new Error('网站响应过大');
-    const reader = res.body.getReader(); let bytes = 0; const chunks = [];
-    for (;;) { const { value, done } = await reader.read(); if (done) break; bytes += value.length;
-      if (bytes > 2 * 1024 * 1024) { await reader.cancel(); throw new Error('网站响应过大'); } chunks.push(value); }
+    const bytes = await readLimited(res, 2 * 1024 * 1024);
     let data;
-    try { data = JSON.parse(Buffer.concat(chunks).toString()); } catch { throw new Error('网站未返回有效 JSON，请检查网站版本和地址'); }
+    try { data = JSON.parse(bytes.toString()); } catch { throw new Error('网站未返回有效 JSON，请检查网站版本和地址'); }
     if (!res.ok) { const err = new Error(res.status === 401 ? '网站登录已失效，请重新登录' :
       res.status === 404 ? '网站未部署下载器接口，请先更新网站' : String(data.error || '网站请求失败').slice(0, 180)); err.status = res.status; throw err; }
     if (route === '/api/login') {
@@ -37,6 +58,21 @@ export class Website {
     const user = await this.call('/api/download/me');
     if (typeof user.id !== 'string' || typeof user.username !== 'string') throw new Error('网站账号响应不兼容');
     return user;
+  }
+  async cover(value, signal) {
+    const key = archiveId(value);
+    if (!key) return null;
+    const response = await this.request(this.origin + '/api/covers/' + key + '?local=1', {
+      headers: { Accept: 'image/*' }, redirect: 'error', cache: 'no-store',
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),
+    });
+    const mime = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+    if (!response.ok || !/^image\/(jpeg|png|webp|gif|avif)$/.test(mime)) {
+      await response.body?.cancel();
+      return null;
+    }
+    const bytes = await readLimited(response, 5 * 1024 * 1024);
+    return bytes.length ? { mime, bytes } : null;
   }
   async collections() {
     const rows = new Map(), seen = new Set(); let cursor = null;

@@ -7,6 +7,8 @@ const log = require(vendor + '/server/src/util/log.js');
 // Upstream can log request diagnostics: do not forward payloads, URLs or headers.
 log.info = log.warn = log.error = () => {};
 const Client = require(vendor + '/server/src/service/client.js');
+const { engineFailure } = require('./engine-errors.cjs');
+const Guard = require(vendor + '/server/src/service/upstream-guard.js');
 const Stream = require(vendor + '/server/src/service/stream.js');
 process.on('message', async message => {
   try {
@@ -26,10 +28,7 @@ process.on('message', async message => {
     if (network.isBlocked()) throw new Error('上游要求暂停');
     process.send({ id: message.id, value, network: network.events });
   } catch (error) {
-    const blocked = network.isBlocked() || /SECURITY|LOGIN|AUTH|BLOCK|COOLDOWN/i.test(error.code || '') ||
-      /429|403|验证|登录|风控|熔断|冷却/.test(error.message);
-    // Allowlist errors here are deliberately generic; never serialize an upstream payload.
-    process.send({ id: message.id, error: blocked ? '上游限流、验证或授权受限，请稍后手动继续' :
-      '红果接口或视频处理失败，请检查网络、来源 ID 或稍后重试', blocked, network: network.events });
+    const failure = engineFailure(error, network.isBlocked(), Guard.state(), message.action);
+    process.send({ id: message.id, ...failure, network: network.events });
   }
 });

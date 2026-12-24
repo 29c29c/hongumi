@@ -106,6 +106,7 @@ test('HTTP flow protects local API, reads favorites, persists queue, and clears 
   const dir = sandbox(t); let calls = 0;
   const app = await startServer({ root: dir, port: 0, engine: engineFor(dir), websiteFactory: () => ({ origin,
     login: async () => user, collections: async () => { calls++; return items(); },
+    cover: async () => ({mime:'image/png', bytes:Buffer.from([137,80,78,71])}),
     episodes: async () => [{ vid: '10000000000001', number: 1 }, { vid: '10000000000002', number: 2 }], call: async () => user }) });
   t.after(() => app.close());
   const bootstrap = await fetch(app.base + '/api/bootstrap'); const csrf = (await bootstrap.json()).csrf;
@@ -115,11 +116,18 @@ test('HTTP flow protects local API, reads favorites, persists queue, and clears 
   assert.equal((await fetch(app.base + '/api/state')).status, 403);
   assert.equal((await call('/api/login', { origin, email: 'test@example.com', password: 'private' }, { Origin: 'https://evil.example' })).status, 403);
   assert.equal((await call('/api/login', { origin, email: 'test@example.com', password: 'private' })).status, 200);
+  assert.equal((await fetch(app.base + '/api/cover?id=c0')).status, 403);
+  assert.equal((await call('/api/cover?id=not-in-collection')).status, 404);
+  const cover = await call('/api/cover?id=c0');
+  assert.equal(cover.headers.get('Cache-Control'), 'no-store');
+  assert.equal(cover.headers.get('Content-Type'), 'image/png');
+  assert.equal((await cover.arrayBuffer()).byteLength, 4);
   const state = await (await call('/api/state')).json(); assert.equal(state.items.length, 20); assert.equal(calls, 1);
   await call('/api/state?page=2'); assert.equal(calls, 1);
   await call('/api/enqueue', { ids: ['c0'] }); await idle(app.queue);
   assert.equal((await (await call('/api/state?hideDone=1')).json()).total, 22);
   await call('/api/logout', {}); assert.equal((await (await call('/api/state')).json()).user, null);
+  assert.equal((await call('/api/cover?id=c0')).status, 401);
   const disk = fs.readdirSync(path.join(dir, '.runtime')).filter(f => f.endsWith('.json')).map(f => fs.readFileSync(path.join(dir, '.runtime', f), 'utf8')).join('');
   assert.ok(!disk.includes('private')); assert.ok(!disk.includes('hongumi_session'));
 });
@@ -169,4 +177,89 @@ test('archive refuses queued and in-flight jobs even immediately after pause', a
   queue.control('pause'); assert.throws(() => queue.archive(['c0']), /等待/);
   assert.equal(queue.list(new URLSearchParams(), true).total, 1);
   release(); await idle(queue); assert.equal(queue.archive(['c0', 'c1']), 2);
+});
+
+test('empty responses cool down once and resume only missing episodes, without resetting the engine', async t => {
+  const dir = sandbox(t), engine = engineFor(dir), download = engine.download;
+  const attempts = [], waits = [];
+  engine.reset = () => assert.fail('automatic recovery must not reset the SDK');
+  engine.download = async (id, vid) => {
+    attempts.push(vid);
+    if (vid.endsWith('2') && !waits.length)
+      throw Object.assign(new Error('empty'), { retryAt: Date.now() + 30000 });
+    return download(id, vid);
+  };
+  const queue = new Queue(new Store(dir), engine);
+  queue.waitForSource = async ms => { waits.push(ms); };
+  queue.attach(origin, user); queue.updateItems(items(1)); queue.enqueue(['c0']); await idle(queue);
+  assert.equal(waits.length, 1); assert.ok(waits[0] > 25000);
+  assert.deepEqual(attempts.map(v => v.slice(-1)), ['1', '2', '2']);
+  assert.equal(queue.details(items()[0].sourceId).status, 'done');
+});
+
+test('persistent empty responses pause the entire queue and never fail untouched episodes', async t => {
+  const dir = sandbox(t), engine = engineFor(dir); let attempts = 0, waits = 0;
+  const short = engine.episodes;
+  engine.episodes = async id => id === items(2)[1].sourceId ? short() : Array.from({length:433}, (_,i) => ({number:i+1, vid:String(10000000000000+i)}));
+  engine.download = async () => { attempts++; throw Object.assign(new Error('empty'), { retryAt: Date.now() + 30000 }); };
+  const queue = new Queue(new Store(dir), engine);
+  queue.waitForSource = async () => { waits++; };
+  queue.attach(origin,user); queue.updateItems(items(2)); queue.enqueue(['c0','c1']); await idle(queue);
+  const job = queue.details(items()[0].sourceId);
+  assert.equal(attempts,3); assert.equal(waits,1);
+  assert.match(job.error, /空响应/); assert.equal(job.status, 'paused');
+  assert.equal(job.episodes.filter(e=>e.status==='pending').length,433);
+  assert.equal(queue.details(items()[1].sourceId).status,'paused');
+  engine.download = engineFor(dir).download;
+  queue.control('resume',items()[1].sourceId); await idle(queue);
+  assert.equal(queue.details(items()[1].sourceId).status,'done');
+});
+
+test('pause interrupts the wait without dispatching a probe', async t => {
+  const dir = sandbox(t), engine = engineFor(dir);
+  let attempts = 0;
+  engine.download = async () => { attempts++; throw Object.assign(new Error('empty'), { retryAt: Date.now() + 30000 }); };
+  const queue = new Queue(new Store(dir), engine);
+  queue.attach(origin,user); queue.updateItems(items(1)); queue.enqueue(['c0']);
+  await delay(30); assert.ok(queue.cooldown); queue.control('pause'); await idle(queue);
+  assert.equal(attempts,2); assert.equal(queue.details(items()[0].sourceId).status,'paused');
+});
+
+test('SDK empty, circuit-open, refusal and session errors remain distinct without leaking payloads', async () => {
+  const { default: { engineFailure } } = await import('../src/engine-errors.cjs');
+  const until = Date.now()+65000;
+  const classify = (code, extra={}) => engineFailure({ code, message:'private-token', ...extra },false,{openUntil:until},'download');
+  for (const code of ['PLAYBACK_EMPTY_RESPONSE','PLAYBACK_CIRCUIT_OPEN']) {
+    const result = classify(code);
+    assert.equal(result.retryAt,until); assert.ok(!JSON.stringify(result).includes('private-token'));
+  }
+  assert.equal(classify('PLAYBACK_EMPTY_RESPONSE',{backoff:true}).blocked,true);
+  assert.equal(classify('BUSINESS_REJECTED').retryable,false);
+  assert.equal(classify('BUSINESS_REJECTED', {businessCode:110001}).blocked,true);
+  assert.equal(classify('DEVICE_REGISTRATION_FAILED').blocked,true);
+  assert.equal(classify('UPSTREAM_BLOCKED').blocked,true);
+});
+
+test('only fetch archived images on the configured website, without cookies, redirects or disk cache', async () => {
+  const { createHash } = await import('node:crypto');
+  const source = 'https://cdn.example/image.heic?expires=0';
+  const key = createHash('sha256').update(source).digest('hex');
+  let calls=0;
+  const client = new Website(origin, async (url, init) => {
+    calls++;
+    assert.equal(url, origin+'/api/covers/'+key+'?local=1');
+    assert.equal(init.headers.Cookie,undefined);
+    assert.equal(init.cache,'no-store'); assert.equal(init.redirect,'error');
+    return new Response(new Uint8Array([255,216,255]), {headers:{'Content-Type':'image/jpeg'}});
+  });
+  client.cookie='hongumi_session=private';
+  assert.equal((await client.cover(source)).mime,'image/jpeg');
+  assert.equal((await client.cover('/api/covers/'+key)).bytes.length,3);
+  assert.equal(await client.cover('//other.example/url'),null);
+  assert.equal(await client.cover('/api/covers/../../logout'),null);
+  assert.equal(calls,2);
+  client.request=async()=>new Response('<html>',{headers:{'Content-Type':'text/html'}});
+  assert.equal(await client.cover(source),null);
+  client.request=async()=>new Response(new Uint8Array(5242881),{headers:{'Content-Type':'image/png'}});
+  await assert.rejects(client.cover(source),/过大/);
 });

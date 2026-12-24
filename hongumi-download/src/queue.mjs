@@ -13,6 +13,7 @@ export class Queue {
     return this.current;
   }
   detach() {
+    this.cooldown?.abort();
     if (this.current) {
       for (const job of Object.values(this.current.state.jobs))
         if (['queued', 'running'].includes(job.status)) job.status = 'paused';
@@ -135,6 +136,7 @@ export class Queue {
     if (!['pause', 'cancel', 'resume'].includes(action)) throw new Error('未知任务操作');
     for (const job of jobs) {
       if (this.isArchived(ctx, job.sourceId)) continue;
+      if (job === this.executing && action !== 'resume') this.cooldown?.abort();
       if (action === 'pause' && ['queued', 'running'].includes(job.status)) job.status = 'paused';
       if (action === 'cancel' && job.status !== 'done') job.status = 'cancelled';
       if (action === 'resume' && !['done', 'queued', 'running'].includes(job.status) && (sourceId || job.status !== 'cancelled')) { job.status = 'queued'; job.error = null; }
@@ -169,6 +171,11 @@ export class Queue {
       }
     } finally { this.busy = false; }
   }
+  async waitForSource(ms, signal) {
+    await delay(ms, undefined, { signal }).catch(error => {
+      if (error.name !== 'AbortError') throw error;
+    });
+  }
   async run(ctx, job) {
     job.status = 'running'; ctx.save();
     const active = () => this.current === ctx && job.status === 'running';
@@ -181,10 +188,17 @@ export class Queue {
         return previous?.number === ep.number ? { ...previous, ...ep } : { ...ep, status: 'pending' };
       });
       job.expected = Math.max(job.expected, episodes.length); this.reconcile(ctx, job); ctx.save();
-      let cursor = 0;
+      // A circuit-open result is shared by every episode, not a broken file.
+      // Let in-flight work settle, then retry only one missing episode first.
+      let cursor = 0, retryAt = 0, resumeFrom = Infinity;
+      const pauseQueue = message => {
+        job.error = message;
+        for (const other of Object.values(ctx.state.jobs))
+          if (['running', 'queued'].includes(other.status)) other.status = 'paused';
+      };
       const worker = async () => {
-        while (active()) {
-          const ep = job.episodes[cursor++]; if (!ep) break;
+        while (active() && !retryAt) {
+          const index = cursor++, ep = job.episodes[index]; if (!ep) break;
           if (ep.status === 'done') continue;
           ep.status = 'running'; ep.error = null; ctx.save();
           for (let attempt = 1; attempt <= 3; attempt++) {
@@ -199,20 +213,49 @@ export class Queue {
               fs.copyFileSync(source, tmp); fs.renameSync(tmp, dest);
               ep.status = 'done'; ep.size = fs.statSync(dest).size; ep.error = null; break;
             } catch (error) {
-              ep.error = String(error.message).slice(0, 180); ep.status = 'failed';
-              if (error.blocked) {
-                job.error = ep.error;
-                for (const other of Object.values(ctx.state.jobs)) if (['running', 'queued'].includes(other.status)) other.status = 'paused';
+              if (['ENOSPC', 'EDQUOT', 'EACCES', 'EROFS'].includes(error.code)) {
+                ep.status = 'pending';
+                ep.error = '视频文件写入失败，请检查磁盘空间和目录权限';
+                pauseQueue(ep.error);
                 break;
               }
-              if (!active() || attempt === 3) break;
+              ep.error = String(error.message).slice(0, 180);
+              if (error.blocked) {
+                ep.status = 'pending';
+                pauseQueue(ep.error);
+                break;
+              }
+              if (error.retryAt) {
+                retryAt = Math.max(retryAt, error.retryAt);
+                resumeFrom = Math.min(resumeFrom, index);
+                ep.status = 'pending';
+                break;
+              }
+              ep.status = 'failed';
+              if (!active() || retryAt || error.retryable === false || attempt === 3) break;
               await delay(800 * attempt);
+              if (!active() || retryAt) break;
             }
           }
           job.done = job.episodes.filter(e => e.status === 'done').length; ctx.save();
         }
       };
       await Promise.all([worker(), worker()]);
+      if (active() && retryAt) {
+        const wait = Math.max(0, retryAt - Date.now());
+        job.error = `红果单集接口返回空响应，将于 ${new Date(retryAt).toLocaleTimeString('zh-CN')} 重试`;
+        ctx.save();
+        this.cooldown = new AbortController();
+        try { await this.waitForSource(wait, this.cooldown.signal); }
+        finally { this.cooldown = null; job.error = null; }
+        if (active()) {
+          retryAt = 0;
+          cursor = resumeFrom;
+          await worker();
+          if (active() && retryAt)
+            pauseQueue('红果单集接口仍返回空响应，队列已暂停。请稍后继续，已下载的分集会保留。');
+        }
+      }
       const complete = this.reconcile(ctx, job);
       if (!complete && job.status === 'running') job.status = job.done ? 'partial' : 'failed';
       if (!complete && !job.error && job.episodes.some(ep => ep.status === 'failed')) job.error = '部分集数失败，可重试补集';

@@ -27,7 +27,10 @@ export class Engine {
     child.on('message', message => {
       const item = this.pending.get(message.id); if (!item) return;
       clearTimeout(item.timer); this.pending.delete(message.id); this.network = message.network || [];
-      message.error ? item.reject(Object.assign(new Error(message.error), { blocked: message.blocked })) : item.resolve(message.value);
+      if (message.error) {
+        const { blocked, retryAt, retryable } = message;
+        item.reject(Object.assign(new Error(message.error), { blocked, retryAt, retryable }));
+      } else item.resolve(message.value);
     });
     const failed = () => { if (this.child !== child) return; this.child = null;
       for (const item of this.pending.values()) { clearTimeout(item.timer); item.reject(new Error('下载引擎已停止')); } this.pending.clear(); };

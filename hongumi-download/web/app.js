@@ -21,21 +21,71 @@ function selectionState() {
   $('#select-page').indeterminate = !$('#select-page').checked && eligible.some(i => selected.has(i.id));
 }
 const date = value => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '尚未同步';
+// Keep only the current page's covers. Polling rebuilds the rows every 2.5s,
+// so retain the same image nodes (including any request still in flight).
+const covers = new Map();
+function updateCovers() {
+  const rows = [...$('#results').querySelectorAll('.collection-row')];
+  const visible = new Set(state.user ? rows.map(row => row.dataset.id) : []);
+  for (const [id, entry] of covers) {
+    if (visible.has(id) && entry.source === state.items.find(i => i.id === id)?.cover &&
+        (entry.loaded || entry.syncedAt === state.syncedAt)) continue;
+    entry.abort.abort();
+    if (entry.url) URL.revokeObjectURL(entry.url);
+    covers.delete(id);
+  }
+  if (!state.user) return;
+  for (const [index, row] of rows.entries()) {
+    const item = state.items[index];
+    if (!item.cover) continue;
+    let entry = covers.get(item.id);
+    if (!entry) {
+      entry = { source: item.cover, syncedAt: state.syncedAt, abort: new AbortController(),
+        node: row.querySelector('.cover') };
+      covers.set(item.id, entry);
+      loadCover(item.id, entry);
+    } else {
+      row.querySelector('.cover').replaceWith(entry.node);
+    }
+  }
+}
+async function loadCover(id, entry) {
+  const signal = entry.abort.signal;
+  try {
+    const response = await fetch('/api/cover?id=' + encodeURIComponent(id), {
+      headers: { 'X-Local-Token': csrf }, cache: 'no-store', signal,
+    });
+    if (!response.ok || !response.headers.get('content-type')?.startsWith('image/')) return;
+    const blob = await response.blob();
+    if (signal.aborted) return;
+    const image = new Image();
+    image.className = 'cover'; image.alt = '';
+    entry.url = URL.createObjectURL(blob);
+    image.src = entry.url;
+    await image.decode();
+    if (signal.aborted) return;
+    entry.node.replaceWith(image);
+    entry.node = image;
+    entry.loaded = true;
+  } catch {
+    if (entry.url) URL.revokeObjectURL(entry.url);
+  }
+}
 function render() {
   $('#login-panel').hidden = !!state.user; $('#library').hidden = !state.user;
   $('#account').innerHTML = state.user ? `<span>${escape(state.user.username)}</span><button id="logout">退出账号</button>` : '';
-  if (!state.user) return;
+  if (!state.user) { $('#results').replaceChildren(); updateCovers(); return; }
   $('#sync-info').textContent = `${state.origin} · 最近同步 ${date(state.syncedAt)}${state.error ? ' · 同步失败，当前为上次完整片单：' + state.error : ''}`;
   $('#stat-total').textContent = state.collectionTotal;
   $('#stat-done').textContent = state.completed; $('#stat-archived').textContent = state.archived; $('#stat-active').textContent = state.active;
   $('#results').innerHTML = state.items?.length ? state.items.map(item => {
-    let cover = ''; try { const u = new URL(item.cover); if (u.protocol === 'https:') cover = u.href; } catch {}
     const disabled = ['done', 'archived'].includes(item.downloadStatus) || !/^\d{10,30}$/.test(item.sourceId);
     const progressing = ['running', 'queued'].includes(item.downloadStatus);
     const action = progressing ? 'pause' : 'download';
     const actionLabel = item.downloadStatus === 'archived' ? '已归档' : progressing ? '暂停' : item.downloadStatus === 'done' ? '已下载' : item.done ? '补齐缺集' : ['paused', 'failed', 'cancelled'].includes(item.downloadStatus) ? '继续 / 重试' : '下载整剧';
-    return `<article class="collection-row" data-id="${escape(item.id)}" data-source="${escape(item.sourceId)}"><label class="check"><input class="row-select" type="checkbox" aria-label="选择 ${escape(item.title)}" ${selected.has(item.id) ? 'checked' : ''} ${disabled ? 'disabled' : ''}></label>${cover ? `<img class="cover" src="${escape(cover)}" alt="" referrerpolicy="no-referrer" loading="lazy">` : '<div class="cover cover-placeholder" aria-hidden="true">短剧</div>'}<div><h2 class="row-title">${escape(item.title)}</h2><p class="row-meta">${escape(collectionLabels[item.status])} · ${item.episodeCount} 集</p><p class="row-meta" title="${item.collectedAtSource === 'created' ? '创建收藏时记录' : '旧收藏时间来自历史回填，不保证为准确首次收藏时间'}">收藏于 ${escape(date(item.collectedAt))}${item.collectedAtSource === 'created' ? '' : ' · 历史回填'}</p>${item.error ? `<p class="row-error">${escape(item.error)}</p>` : ''}</div><div class="row-state"><span class="state-tag ${escape(item.downloadStatus)}">${escape(labels[item.downloadStatus])}</span><div class="progress">${item.downloadStatus === 'archived' ? '已移至其他机器备份' : item.done + ' / ' + item.total + ' 集'}</div></div><div class="row-actions"><button data-action="${action}" ${disabled || busy ? 'disabled' : ''}>${actionLabel}</button>${item.downloadStatus === 'archived' ? '<button class="text-button" data-action="unarchive">取消归档</button>' : ''}${!['new', 'archived'].includes(item.downloadStatus) ? '<button class="text-button" data-action="details">分集进度</button>' : ''}${['queued', 'paused'].includes(item.downloadStatus) ? '<button class="text-button" data-action="cancel">取消任务</button>' : ''}</div></article>`;
+    return `<article class="collection-row" data-id="${escape(item.id)}" data-source="${escape(item.sourceId)}"><label class="check"><input class="row-select" type="checkbox" aria-label="选择 ${escape(item.title)}" ${selected.has(item.id) ? 'checked' : ''} ${disabled ? 'disabled' : ''}></label><div class="cover cover-placeholder" aria-hidden="true">短剧</div><div><h2 class="row-title">${escape(item.title)}</h2><p class="row-meta">${escape(collectionLabels[item.status])} · ${item.episodeCount} 集</p><p class="row-meta" title="${item.collectedAtSource === 'created' ? '创建收藏时记录' : '旧收藏时间来自历史回填，不保证为准确首次收藏时间'}">收藏于 ${escape(date(item.collectedAt))}${item.collectedAtSource === 'created' ? '' : ' · 历史回填'}</p>${item.error ? `<p class="row-error">${escape(item.error)}</p>` : ''}</div><div class="row-state"><span class="state-tag ${escape(item.downloadStatus)}">${escape(labels[item.downloadStatus])}</span><div class="progress">${item.downloadStatus === 'archived' ? '已移至其他机器备份' : item.done + ' / ' + item.total + ' 集'}</div></div><div class="row-actions"><button data-action="${action}" ${disabled || busy ? 'disabled' : ''}>${actionLabel}</button>${item.downloadStatus === 'archived' ? '<button class="text-button" data-action="unarchive">取消归档</button>' : ''}${!['new', 'archived'].includes(item.downloadStatus) ? '<button class="text-button" data-action="details">分集进度</button>' : ''}${['queued', 'paused'].includes(item.downloadStatus) ? '<button class="text-button" data-action="cancel">取消任务</button>' : ''}</div></article>`;
   }).join('') : `<div class="empty"><h2>${state.collectionTotal ? '没有符合条件的短剧' : '你的本地片库，等待第一部收藏'}</h2><p>${state.collectionTotal ? '试试其他搜索词，或取消隐藏已下载。' : '在网站收藏短剧后，点击“刷新收藏”即可开始。'}</p></div>`;
+  updateCovers();
   $('#pagination').innerHTML = `<button id="previous" ${state.page <= 1 ? 'disabled' : ''}>上一页</button><span>第 ${state.page} / ${state.pages} 页 · ${state.total} 部</span><button id="next" ${state.page >= state.pages ? 'disabled' : ''}>下一页</button>`;
   selectionState();
 }
