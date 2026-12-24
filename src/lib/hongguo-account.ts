@@ -121,6 +121,19 @@ export async function requestHongguoSync(userId: string) {
     return { message: "已提交同步任务" };
   });
 }
+// Import results outlive category snapshots and are removed with the binding.
+// Include older batches too, even when they no longer appear in recent jobs.
+function unavailableSources(bindingId: string) {
+  return Prisma.sql`
+    SELECT DISTINCT i."sourceId"
+    FROM "HongguoImportItem" i JOIN "HongguoJob" j ON j.id=i."jobId"
+    WHERE j."bindingId"=${bindingId} AND j.kind='IMPORT' AND i.status='UNAVAILABLE'
+    AND NOT EXISTS (SELECT 1 FROM "Season" s WHERE s."sourceId"=i."sourceId")`;
+}
+async function unavailableIds(tx: Tx, bindingId: string) {
+  const rows = await tx.$queryRaw<{ sourceId: string }[]>(unavailableSources(bindingId));
+  return new Set(rows.map((r) => r.sourceId));
+}
 export async function requestHongguoImport(
   userId: string,
   memberIds: string[],
@@ -143,7 +156,11 @@ export async function requestHongguoImport(
       );
     if (members.some((m) => !m.online || !/^[1-9]\d{7,29}$/.test(m.sourceId)))
       throw new AccountError("FORMAT", "待上线作品暂不能收录");
-    const sourceIds = [...new Set(members.map((m) => m.sourceId))];
+    const unavailable = await unavailableIds(tx, binding.id);
+    const sourceIds = [...new Set(members.map((m) => m.sourceId))]
+      .filter((id) => !unavailable.has(id));
+    if (!sourceIds.length)
+      throw new AccountError("FORMAT", "所选作品均已下架，无需重复收录");
     if (
       await tx.catalogBlock.count({
         where: { kind: "season", sourceId: { in: sourceIds } },
@@ -202,6 +219,8 @@ export async function retryHongguoImport(userId: string, jobId: string) {
     },
   });
   const seen = new Set<string>();
+  if (!rows.length)
+    throw new AccountError("FORMAT", "没有可重试的失败项目");
   return requestHongguoImport(
     userId,
     rows
@@ -289,7 +308,8 @@ export async function hongguoLibrary(
       ? input.category
       : "all",
     q = (input.q || "").trim().slice(0, 120),
-    catalogued = input.catalogued !== "no";
+    unavailable = input.catalogued === "unavailable",
+    catalogued = !unavailable && input.catalogued !== "no";
   const collected =
     catalogued && ["yes", "no"].includes(input.collected || "")
       ? input.collected
@@ -301,7 +321,10 @@ export async function hongguoLibrary(
       : collected === "no"
         ? Prisma.sql`AND NOT ${ownCollection}`
         : Prisma.empty;
-  const condition = Prisma.sql`m."bindingId"=${b.id} ${cat !== "all" ? Prisma.sql`AND m.category=${cat}` : Prisma.empty} ${q ? Prisma.sql`AND strpos(lower(COALESCE(s.title,m.title)),lower(${q}))>0` : Prisma.empty} AND ${catalogued ? Prisma.sql`s.id IS NOT NULL` : Prisma.sql`s.id IS NULL`} ${collectionFilter}`;
+  const state = catalogued
+    ? Prisma.sql`s.id IS NOT NULL`
+    : Prisma.sql`s.id IS NULL AND m."sourceId" ${unavailable ? Prisma.sql`IN` : Prisma.sql`NOT IN`} (${unavailableSources(b.id)})`;
+  const condition = Prisma.sql`m."bindingId"=${b.id} ${cat !== "all" ? Prisma.sql`AND m.category=${cat}` : Prisma.empty} ${q ? Prisma.sql`AND strpos(lower(COALESCE(s.title,m.title)),lower(${q}))>0` : Prisma.empty} AND ${state} ${collectionFilter}`;
   const [count] = await db.$queryRaw<
     { total: number; unordered: number }[]
   >`SELECT COUNT(DISTINCT m."sourceId")::int AS total, COUNT(*) FILTER (WHERE m."sourcePosition" IS NULL)::int AS unordered FROM "HongguoMember" m LEFT JOIN "Season" s ON s."sourceId"=m."sourceId" WHERE ${condition}`;
@@ -382,6 +405,7 @@ export async function hongguoLibrary(
             : season?.cover || member.cover,
         episodeCount: season?.episodeCount || member.episodeCount,
         online: group.some((m) => m.online),
+        unavailable,
         categories: group.map((m) => m.category as Category),
         seasonId: season?.id || null,
         status: season?.collections[0]?.status,
@@ -663,15 +687,17 @@ async function syncPage(job: HongguoJob, adapter: AccountAdapter) {
         });
         return;
       }
+      const unavailable = await unavailableIds(tx, binding.id);
       if (!partial)
         await tx.hongguoMember.deleteMany({
           where: {
             bindingId: binding.id,
             category,
-            sourceId: { notIn: staged.map((i) => i.sourceId) },
+            sourceId: { notIn: [...unavailable, ...staged.map((i) => i.sourceId)] },
           },
         });
-      for (const [sourcePosition, item] of staged.entries())
+      for (const [sourcePosition, item] of staged.entries()) {
+        if (unavailable.has(item.sourceId)) continue;
         await tx.hongguoMember.upsert({
           where: {
             bindingId_category_sourceId: {
@@ -695,6 +721,7 @@ async function syncPage(job: HongguoJob, adapter: AccountAdapter) {
             ...(!partial ? { sourcePosition } : {}),
           },
         });
+      }
       await tx.hongguoJob.update({
         where: { id: job.id },
         data: {
@@ -828,6 +855,7 @@ async function importItem(job: HongguoJob, adapter: AccountAdapter) {
       throw e;
     // Persist only the fixed diagnostic message, never an arbitrary upstream/DB error.
     await db.$transaction(async (tx) => {
+      await lockUser(tx, binding.userId);
       if (
         !(await tx.hongguoJob.findFirst({
           where: { id: job.id, lease: job.lease, status: "RUNNING" },

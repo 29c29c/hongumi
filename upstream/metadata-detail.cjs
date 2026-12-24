@@ -6,6 +6,7 @@ const Http = require("../util/http");
 const Safeguards = require("../core/safeguards");
 const DETAIL = "https://reading.snssdk.com/novel/player/video_detail/v1/";
 const SEARCH = "https://reading.snssdk.com/reading/bookapi/search/tab/v";
+const SHARE = "https://novelquickapp.com/hongguo/ug/pages/video-animation-share";
 const pending = new Map();
 let blockedUntil = 0,
   lastRisk = null;
@@ -60,6 +61,23 @@ async function request(endpoint, params, body) {
       "passport-sdk-version": "50561",
     },
   });
+  const text = responseText(response);
+  if (!text.trim() && endpoint === DETAIL) return null;
+  if (!text.trim()) throw invalid("EMPTY", "公开资料接口返回空响应");
+  let raw;
+  try {
+    raw = parseJson(text);
+  } catch {
+    throw invalid("FORMAT", "公开资料接口未返回有效 JSON");
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw))
+    throw invalid("FORMAT", "公开资料接口返回格式异常");
+  Safeguards.checkResponse(raw);
+  if (raw.Code != null)
+    Safeguards.checkResponse({ code: Number(raw.Code), message: raw.Message });
+  return raw;
+}
+function responseText(response) {
   if (response.status === 429) {
     const error = new Safeguards.RiskControlError(
       "公开资料接口限流，请冷却后重试",
@@ -79,26 +97,94 @@ async function request(endpoint, params, body) {
   if (response.status !== 200)
     throw new Error("公开资料接口 HTTP " + response.status);
   const text = response.text();
-  if (!text || text.length > 12 * 1024 * 1024)
-    throw invalid("FORMAT", "公开资料接口返回空响应或超过大小限制");
+  if (text.length > 12 * 1024 * 1024)
+    throw invalid("FORMAT", "公开资料接口超过大小限制");
+  return text;
+}
+function parseJson(text) {
   // Preserve numeric 64-bit IDs without touching digits inside JSON strings.
-  const raw = JSON.parse(
+  return JSON.parse(
     text.replace(
       /("(?:[^"\\]|\\.)*")|(-?\d{16,})(?=\s*[,}\]])/g,
       (all, quoted, n) => quoted || '"' + n + '"',
     ),
   );
-  Safeguards.checkResponse(raw);
-  return raw;
 }
+
+// Only an empty HTTP 200 warrants a second source. The public share page
+// supplies ordered numeric chapter IDs, but often omits the series ID.
+// Independently match the drama tab by series ID, first episode and count.
+async function shareDetail(sid) {
+  await Safeguards.throttle().wait();
+  if (lastRisk && Date.now() < blockedUntil) throw lastRisk;
+  const html = responseText(await Http.send({
+    url: SHARE + "?video_id=" + sid,
+    method: "GET",
+    headers: { Accept: "text/html" },
+    timeoutMs: 8000,
+    followRedirect: false,
+  }));
+  for (const [, attr] of html.matchAll(/data-fn-args="([^"]*)"/g)) {
+    let data;
+    try {
+      const args = parseJson(attr.replace(/&quot;/g, '"').replace(/&amp;/g, "&"));
+      if (!Array.isArray(args)) continue;
+      data = args[2];
+    } catch { continue; }
+    const series = data?.series_data;
+    const ids = data?.chapter_ids;
+    if (!series && !ids) continue;
+    if (series?.series_id != null && series.series_id !== sid)
+      throw invalid("MISMATCH", "分享页作品身份不匹配");
+    if (data.BaseResp) {
+      const { StatusCode: code, StatusMessage: message } = data.BaseResp;
+      Safeguards.checkResponse({ code: Number(code), message });
+      if (Number(code) === 101001 && message === "该剧集已下架")
+        throw invalid("UNAVAILABLE", "已下架，无法收录");
+      if (Number(code) !== 0) throw new Error("公开分享资料业务拒绝");
+    }
+    const title = typeof series?.title === "string" ? series.title.trim() : "";
+    const count = Number(series?.serial_count);
+    if (!title || title.length > 120 || !Number.isSafeInteger(count) ||
+        count < 1 || count > 10000 || !Array.isArray(ids) || ids.length !== count ||
+        new Set(ids).size !== count ||
+        ids.some(id => typeof id !== "string" || !/^\d{8,30}$/.test(id)))
+      throw invalid("INCOMPLETE", "分享页分集不完整");
+    const page = await search(title, 0);
+    const match = page.results.find(row => row.series_id === sid);
+    if (!match || match.first_vid !== ids[0])
+      throw invalid("MISMATCH", "公开资料无法确认作品和首集身份");
+    if (match.episode_cnt !== count)
+      throw invalid("INCOMPLETE", "分享页与剧集分类的集数不一致");
+    return {
+      series_id: match.series_id,
+      series_title: match.title,
+      series_status: match.series_status,
+      series_intro: match.abstract || series.series_intro,
+      series_cover: match.cover || series.series_cover,
+      copyright: match.copyright,
+      cover_tag_info_list: series.category_list,
+      episode_cnt: count,
+      video_list: ids.map((vid, i) => ({ vid, vid_index: i + 1 })),
+    };
+  }
+  throw invalid("EMPTY", "详情为空，分享页未提供可核对的分集");
+}
+
 async function detail(sid) {
   const raw = await request(DETAIL, {}, Buffer.from(JSON.stringify({ series_id: sid })));
+  const vd = raw === null ? await shareDetail(sid) : appDetail(raw);
+  return validateDetail(sid, vd);
+}
+function appDetail(raw) {
   // Verified public metadata response: HTTP 200, code 101001, "该剧集已下架".
   // Keep risk/auth checks above this classification; unknown errors still fail.
   if (Number(raw.code) === 101001)
     throw invalid("UNAVAILABLE", "已下架，无法收录");
   if (Number(raw.code) !== 0) throw new Error("公开资料接口业务拒绝");
-  const vd = raw.data && raw.data.video_data;
+  return raw.data && raw.data.video_data;
+}
+function validateDetail(sid, vd) {
   if (
     !vd ||
     String(vd.series_id) !== sid ||
@@ -160,7 +246,7 @@ exports.read = function (sid) {
 
 // The drama tab returns a complete upstream page even when it has fewer
 // than ten rows. Keep its opaque continuation on the server.
-exports.search = async function (query, offset) {
+async function search(query, offset) {
   const cursorKey = (n) => Safeguards.cacheKey("drama-cursor", n, query);
   const cursor = offset ? Safeguards.cacheGet(cursorKey(offset)) : {};
   if (!cursor) return null;
@@ -179,4 +265,5 @@ exports.search = async function (query, offset) {
     if (page.results.length) Safeguards.cacheSet(key, page, 30);
     return page;
   });
-};
+}
+exports.search = search;

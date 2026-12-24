@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { runInNewContext } from "node:vm";
 const sid = "7694138516845890585";
 function setup(
@@ -8,6 +9,7 @@ function setup(
   status = 200,
   response?: Record<string, unknown>,
   checkResponse = (_raw: unknown) => {},
+  fallback?: { html: string; search: object; shareStatus?: number },
 ) {
   let calls = 0,
     devices = 0;
@@ -35,6 +37,8 @@ function setup(
       exports: module.exports,
       Buffer,
       require: (path: string) => {
+        if (path === "./hongumi-search.cjs")
+          return createRequire(import.meta.url)("../upstream/metadata-search.cjs");
         if (path === "./playback-device")
           return {
             getPlaybackDevice: async (options?: unknown) => {
@@ -57,6 +61,9 @@ function setup(
         if (path === "../core/safeguards")
           return {
             throttle: () => ({ wait: async () => {} }),
+            cacheKey: (...parts: string[]) => parts.join(":"),
+            cacheGet: () => null,
+            cacheSet: () => {},
             ApiError: Error,
             RiskControlError: Risk,
             AuthExpiredError: Error,
@@ -66,20 +73,25 @@ function setup(
           return {
             send: async (request: any) => {
               calls++;
+              assert.equal(request.followRedirect, false);
+              assert.ok(!Object.keys(request.headers).some(k => /cookie|token/i.test(k)));
+              if (fallback && calls > 1) {
+                assert.equal(request.method, "GET");
+                if (calls === 2) {
+                  assert.equal(request.url, "https://novelquickapp.com/hongguo/ug/pages/video-animation-share?video_id=" + sid);
+                  return { status: fallback.shareStatus ?? 200, text: () => fallback.html };
+                }
+                assert.equal(calls, 3);
+                assert.equal(request.url, "https://reading.snssdk.com/reading/bookapi/search/tab/v");
+                return { status: 200, text: () => JSON.stringify(fallback.search) };
+              }
               assert.equal(
                 request.url,
                 "https://reading.snssdk.com/novel/player/video_detail/v1/",
               );
               assert.equal(request.method, "POST");
-              assert.equal(request.followRedirect, false);
-              assert.deepEqual(JSON.parse(request.body.toString()), {
-                series_id: sid,
-              });
-              assert.ok(
-                !Object.keys(request.headers).some((k) =>
-                  /cookie|token/i.test(k),
-                ),
-              );
+              assert.deepEqual(JSON.parse(request.body.toString()), { series_id: sid });
+              if (fallback) return { status, text: () => "  " };
               return {
                 status,
                 text: () =>
@@ -186,7 +198,6 @@ test("明确的下架码 101001 输出 UNAVAILABLE，未知业务码和网络错
 });
 
 test("剧集分类独立翻页，不等待凑满十条，保留长 ID 和服务端游标", async () => {
-  const { createRequire } = await import("node:module");
   const cache = new Map<string, unknown>();
   const calls: Record<string, string>[] = [];
   const api = {} as { search: (q: string, offset: number) => Promise<any> };
@@ -249,4 +260,57 @@ test("剧集分类独立翻页，不等待凑满十条，保留长 ID 和服务�
   assert.equal(calls[1].offset, "10");
   tab.has_more = false;
   assert.equal((await api.search("剧集测试", 10)).has_more, false);
+});
+
+const first = "7694138516845890601", second = "7694138516845890602";
+function emptyDetail(options: {
+  ids?: readonly string[]; firstVid?: string; seriesId?: string;
+  searchCount?: number; shareStatus?: number; missing?: boolean;
+} = {}) {
+  const page = {
+    BaseResp: { StatusCode: 0 },
+    series_data: { title: "同名剧", serial_count: 2, play_url: "must-not-leak" },
+    chapter_ids: options.ids ?? [first, second],
+  };
+  const search = {
+    code: 0, search_tabs: [{ tab_type: 29, data: [{ video_data: [
+      { series_id: "7694138516845890586", title: "同名剧", episode_cnt: 2 },
+      { video_detail: {
+        series_id_str: options.seriesId ?? sid, series_title: "同名剧",
+        episode_cnt: options.searchCount ?? 2, first_vid: options.firstVid ?? first,
+      } },
+    ] }] }],
+  };
+  const args = JSON.stringify([null, 0, page]).replaceAll('"', "&quot;");
+  return setup({}, 200, undefined, undefined, {
+    html: options.missing ? "<html></html>" : `<div data-fn-args="${args}"></div>`,
+    search, shareStatus: options.shareStatus,
+  });
+}
+test("详情空正文时核对分享页和剧集搜索，保留完整长 ID，不带入其他页面字段", async () => {
+  const client = emptyDetail();
+  const [a,b] = await Promise.all([client.read(sid), client.read(sid)]);
+  assert.equal(a, b);
+  assert.equal(a.series_id, sid);
+  assert.deepEqual(Array.from(a.video_list, (e: any) => [e.vid, e.vid_index]), [[first, 1], [second, 2]]);
+  assert.ok(!JSON.stringify(a).includes("must-not-leak"));
+  assert.deepEqual(client.counts(), { calls: 3, devices: 2 });
+});
+test("补查拒绝错剧、错首集、预览列表、重复分集和集数冲突，空页不标为下架", async () => {
+  for (const [options, code] of [
+    [{ seriesId: "7694138516845890587" }, "MISMATCH"],
+    [{ firstVid: second }, "MISMATCH"],
+    [{ ids: [first] }, "INCOMPLETE"],
+    [{ ids: [first, first] }, "INCOMPLETE"],
+    [{ ids: [first, "preview"] }, "INCOMPLETE"],
+    [{ searchCount: 3 }, "INCOMPLETE"],
+    [{ missing: true }, "EMPTY"],
+  ] as const) {
+    await assert.rejects(emptyDetail(options).read(sid),
+      (e: any) => e.safeResponse?.metadata_error === code);
+  }
+  const limited = emptyDetail({ shareStatus: 429 });
+  await assert.rejects(limited.read(sid), /限流/);
+  await assert.rejects(limited.read(sid), /限流/);
+  assert.equal(limited.counts().calls, 2);
 });

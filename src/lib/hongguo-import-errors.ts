@@ -14,6 +14,7 @@ export function importFailure(error: unknown, phase: "detail" | "save") {
       HTTP: `元数据服务返回 HTTP ${status || "异常"}，请检查或更新数据服务后重试`,
       NETWORK: "元数据服务连接失败或超时，请检查数据服务",
       RATE: "公开元数据接口限流，已暂停收录，请冷却后手动重试",
+      EMPTY: "红果详情为空，未能补齐分集，请稍后重试",
       FORMAT: "来源资料或分集格式不兼容",
       INCOMPLETE: "来源分集不完整或编号重复，未创建条目",
       MISMATCH: "来源返回的作品 ID 不一致，未创建条目",

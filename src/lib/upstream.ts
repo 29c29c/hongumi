@@ -28,7 +28,7 @@ export type SourceDetail = SourceSeason & {
   }[];
 };
 export class SourceReadError extends Error {
-  constructor(public code: "HTTP" | "NETWORK" | "FORMAT" | "INCOMPLETE" | "MISMATCH" | "UNAVAILABLE" | "RATE", message: string, public status?: number) { super(message); }
+  constructor(public code: "HTTP" | "NETWORK" | "EMPTY" | "FORMAT" | "INCOMPLETE" | "MISMATCH" | "UNAVAILABLE" | "RATE", message: string, public status?: number) { super(message); }
 }
 let cachedKey = "";
 const sourceId = z
@@ -90,9 +90,11 @@ async function request(
       let code: SourceReadError["code"] = res.status === 429 ? "RATE" : "HTTP";
       try {
         const body=await res.json(),safe=body?.safe_response;
-        if (safe?.known_risk_code === true || safe?.risk_keyword === true || safe?.device_id_rejected === true)
+        if (res.status === 429 || safe?.known_risk_code === true || safe?.risk_keyword === true || safe?.device_id_rejected === true)
           code = "RATE";
-        else if(["FORMAT","INCOMPLETE","MISMATCH","UNAVAILABLE"].includes(safe?.metadata_error))code=safe.metadata_error;
+        else if (res.status === 502 &&
+          ["EMPTY", "FORMAT", "INCOMPLETE", "MISMATCH", "UNAVAILABLE"].includes(safe?.metadata_error))
+          code = safe.metadata_error;
       } catch {}
       throw new SourceReadError(code,`红果数据服务暂不可用：HTTP ${res.status}`,res.status);
     }
@@ -143,10 +145,10 @@ export async function detailSource(id: string, options: { skipIdentity?: boolean
   const meta = z.record(z.string(), z.unknown()).parse(data.meta);
   if (!Array.isArray(data.episodes)) throw new SourceReadError("FORMAT", "红果分集响应格式异常");
   const item = sourceItem(meta);
-  if (/已下架|已删除|已失效|资源不存在|作品不存在/.test(string(meta.status))
-    || /^(?:(?:该|本)?(?:作品|短剧|视频|资源))?(?:已下架|已删除|已失效|不存在)[！!。.]?$/.test(item.title.trim()))
-    throw new SourceReadError("UNAVAILABLE", "上游条目已不可用，已保留本地资料");
   if (item.sourceId !== id) throw new SourceReadError("MISMATCH", "红果条目 ID 不一致");
+  if (/已下架|已删除|已失效|资源不存在|作品不存在/.test(string(meta.status))
+    || /^(?:(?:该|本)?(?:作品|短剧|剧集|视频|资源))?(?:已下架|已删除|已失效|不存在)[！!。.]?$/.test(item.title.trim()))
+    throw new SourceReadError("UNAVAILABLE", "上游条目已不可用，已保留本地资料");
   const episodes = data.episodes.map((ep: Record<string, unknown>) => ({
     sourceId: sourceId.parse(ep.vid),
     number: z.number().int().positive().parse(integer(ep.index)),

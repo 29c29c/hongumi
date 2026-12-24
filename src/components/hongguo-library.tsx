@@ -60,12 +60,16 @@ type Row = {
   cover: string;
   episodeCount: number;
   online: boolean;
+  unavailable: boolean;
   categories: string[];
   seasonId: string | null;
   status?: WatchStatus;
   private: boolean;
   blocked: boolean;
 };
+function canImport(row: Row) {
+  return !row.seasonId && row.online && !row.unavailable && !row.blocked;
+}
 type Library = {
   rows: Row[];
   page: number;
@@ -280,9 +284,7 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
       } else next.delete(row.id);
       return next;
     });
-  const selectable = library.rows.filter(
-    (r) => !r.seasonId && r.online && !r.blocked,
-  );
+  const selectable = library.rows.filter(canImport);
   const togglePage = () =>
     setSelected((previous) => {
       const next = new Map(previous),
@@ -428,6 +430,7 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
         {[
           ["yes", "本站已收录"],
           ["no", "待收录"],
+          ["unavailable", "已下架"],
         ].map(([key, label]) => (
           <button
             key={key}
@@ -524,7 +527,7 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
       </form>
       {catalogued === "no" ? (
         <div className="hg-tools">
-          <button disabled={!selectable.length || busy} onClick={togglePage}>
+          <button disabled={loading || !selectable.length || busy} onClick={togglePage}>
             全选 / 取消本页
           </button>
           <span>已选 {selected.size} / 50 部</span>
@@ -550,9 +553,11 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
       ) : null}
       <p className="muted">
         共 {library.total} 部；同一作品的多个来源会合并展示。
-        {catalogued === "no"
-          ? "收录不会自动加入本站个人收藏。"
-          : "可直接设置本站收藏状态，或进入条目页。"}
+        {catalogued === "unavailable"
+          ? "保留确认下架时的片单资料，后续同步和批量收录会跳过这些作品。"
+          : catalogued === "no"
+            ? "收录不会自动加入本站个人收藏。"
+            : "可直接设置本站收藏状态，或进入条目页。"}
       </p>
       <div aria-busy={loading}>
         {loading ? (
@@ -560,7 +565,9 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
         ) : !library.rows.length ? (
           <p className="muted">
             {account?.binding
-              ? "当前筛选没有已同步作品，请查看上方各分类同步状态。"
+              ? catalogued === "unavailable"
+                ? "当前筛选没有已下架作品。"
+                : "当前筛选没有已同步作品，请查看上方各分类同步状态。"
               : "绑定并同步后，片单将显示在这里。"}
           </p>
         ) : (
@@ -573,8 +580,7 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
                   checked={selected.has(row.id)}
                   disabled={
                     busy ||
-                    !row.online ||
-                    row.blocked ||
+                    !canImport(row) ||
                     (!selected.has(row.id) && selected.size >= 50)
                   }
                   onChange={(e) => choose(row, e.target.checked)}
@@ -606,11 +612,13 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
                     <span key={c}>{labels[c]}</span>
                   ))}
                   <span>
-                    {row.online
-                      ? row.episodeCount
-                        ? `${row.episodeCount} 集`
-                        : "已上线"
-                      : "待上线"}
+                    {row.unavailable
+                      ? "已下架"
+                      : row.online
+                        ? row.episodeCount
+                          ? `${row.episodeCount} 集`
+                          : "已上线"
+                        : "待上线"}
                   </span>
                 </div>
                 <p>{row.summary || "简介暂无"}</p>

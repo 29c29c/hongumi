@@ -54,6 +54,7 @@ function parseDramaTab(raw, offset) {
           !Number.isSafeInteger(count) || count < 1 || count > 10000) continue;
       items.set(id, {
         series_id: id, title: title.trim(), episode_cnt: count,
+        first_vid: detail?.first_vid, series_status: detail?.series_status,
         cover: detail?.series_cover || video.cover || "",
         copyright: video.copyright || detail?.copyright || "",
         abstract: detail?.series_intro || video.series_intro || "",

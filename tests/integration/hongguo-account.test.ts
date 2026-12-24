@@ -15,6 +15,7 @@ import {
   unbindHongguo,
   requestHongguoSync,
   requestHongguoImport,
+  retryHongguoImport,
   processHongguoJobs,
   hongguoLibrary,
   hongguoAccountState,
@@ -1101,6 +1102,13 @@ test("明确下架只标记该条目，后续正常作品继续收录，旧整�
     assert.equal(unavailable.status, "UNAVAILABLE");
     assert.match(unavailable.error!, /已下架，无法收录/);
     assert.ok(!unavailable.error!.includes("untrusted"));
+    const pending = await hongguoLibrary(alice, { catalogued: "no" });
+    assert.deepEqual(pending.rows.map(r => r.sourceId), [available.sourceId]);
+    const removed = await hongguoLibrary(alice, { catalogued: "unavailable" });
+    assert.equal(removed.total, 1);
+    assert.equal(removed.rows[0].sourceId, gone.sourceId);
+    assert.equal(removed.rows[0].unavailable, true);
+    assert.equal(removed.rows[0].categories.length, 3);
     await drain(importing);
     assert.deepEqual(reads, [gone.sourceId, available.sourceId]);
     assert.equal(
@@ -1122,6 +1130,28 @@ test("明确下架只标记该条目，后续正常作品继续收录，旧整�
     const saved = await db.season.findUniqueOrThrow({
       where: { sourceId: available.sourceId },
     });
+    const stale = removed.rows[0];
+    await assert.rejects(requestHongguoImport(alice, [stale.id]), /已下架/);
+    await assert.rejects(retryHongguoImport(alice, jobId), /没有可重试/);
+    await sync(); // Removed from the source, then seen again in all categories.
+    await sync({
+      ...adapter,
+      page: async () => ({
+        items: [item(gone.sourceId), item(other)],
+        next: null, complete: true, unresolved: 0,
+      }),
+    });
+    const afterSync = await hongguoLibrary(alice, {
+      catalogued: "unavailable", q: "下架跳过验证", category: "like",
+    });
+    assert.deepEqual(afterSync.rows, [stale]);
+    const remaining = await hongguoLibrary(alice, { catalogued: "no" });
+    assert.equal(remaining.total, 1);
+    assert.equal(remaining.rows[0].sourceId, other);
+    const mixed = await requestHongguoImport(alice, [stale.id, remaining.rows[0].id]);
+    assert.deepEqual(await db.hongguoImportItem.findMany({
+      where: { jobId: mixed.jobId }, select: { sourceId: true },
+    }), [{ sourceId: other }]);
     assert.equal(await db.episode.count({ where: { seasonId: saved.id } }), 1);
     assert.equal(
       await db.collection.count({ where: { seasonId: saved.id } }),
@@ -1182,6 +1212,46 @@ test("收录遇到限流或风控仍暂停整批，不能跳过该项继续打�
     } finally {
       await unbindHongguo(alice);
     }
+  }
+});
+
+test("空响应保留待收录和重试，明确下架仅影响本次绑定", async () => {
+  const { SourceReadError } = await import("../../src/lib/upstream");
+  await bind();
+  try {
+    await sync({
+      ...adapter,
+      page: async () => ({
+        items: [item(other)], next: null, complete: true, unresolved: 0,
+      }),
+    });
+    const pending = () => hongguoLibrary(alice, { catalogued: "no" });
+    const member = (await pending()).rows[0];
+    const batch = await requestHongguoImport(alice, [member.id]);
+    await drain({
+      ...adapter,
+      detail: async () => { throw new SourceReadError("EMPTY", "empty", 502); },
+    });
+    assert.equal((await pending()).total, 1);
+    const retry = await retryHongguoImport(alice, batch.jobId);
+    await drain({
+      ...adapter,
+      detail: async () => { throw new SourceReadError("UNAVAILABLE", "gone", 502); },
+    });
+    assert.equal((await pending()).total, 0);
+    await assert.rejects(retryHongguoImport(alice, batch.jobId), /已下架/);
+    await assert.rejects(retryHongguoImport(alice, retry.jobId), /没有可重试/);
+    const binding = await db.hongguoBinding.create({
+      data: { userId: bob, uid: "111122223333", name: "另一个账号", credentials: "fixture" },
+    });
+    await db.hongguoMember.create({
+      data: { bindingId: binding.id, category: "favorite", ...item(other) },
+    });
+    assert.equal((await hongguoLibrary(bob, { catalogued: "no" })).total, 1);
+    assert.equal((await hongguoLibrary(bob, { catalogued: "unavailable" })).total, 0);
+  } finally {
+    await unbindHongguo(alice);
+    await unbindHongguo(bob);
   }
 });
 

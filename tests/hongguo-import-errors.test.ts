@@ -40,10 +40,11 @@ test("数据服务的分集完整性与限流诊断跨 HTTP 边界保留，原�
   process.env.HONGGUO_API_KEY = "fixture";
   try {
     for (const [safe, code] of [
+      [{ metadata_error: "EMPTY" }, "EMPTY"],
       [{ metadata_error: "INCOMPLETE" }, "INCOMPLETE"],
       [{ metadata_error: "MISMATCH" }, "MISMATCH"],
       [{ metadata_error: "UNAVAILABLE" }, "UNAVAILABLE"],
-      [{ known_risk_code: true }, "RATE"],
+      [{ known_risk_code: true, metadata_error: "UNAVAILABLE" }, "RATE"],
       [{}, "HTTP"],
     ] as const) {
       globalThis.fetch = async () =>
@@ -61,6 +62,17 @@ test("数据服务的分集完整性与限流诊断跨 HTTP 边界保留，原�
           error.code === code &&
           error.status === 502 &&
           !error.message.includes("private"),
+      );
+    }
+    for (const [series_id, code] of [
+      ["7694138516845890586", "MISMATCH"],
+      ["7694138516845890585", "UNAVAILABLE"],
+    ]) {
+      globalThis.fetch = async () =>
+        Response.json({ meta: { series_id, title: "该剧集已下架" }, episodes: [] });
+      await assert.rejects(
+        detailSource("7694138516845890585", { skipIdentity: true }),
+        (error: unknown) => error instanceof SourceReadError && error.code === code,
       );
     }
   } finally {
