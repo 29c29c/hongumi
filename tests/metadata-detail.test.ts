@@ -9,7 +9,10 @@ function setup(
   status = 200,
   response?: Record<string, unknown>,
   checkResponse = (_raw: unknown) => {},
-  fallback?: { html: string; search: object; shareStatus?: number },
+  fallback?: {
+    html: string; search: object; shareStatus?: number;
+    general: object; generalStatus?: number; dramaStatus?: number;
+  },
 ) {
   let calls = 0,
     devices = 0;
@@ -53,10 +56,14 @@ function setup(
           };
         if (path === "../core/pure-sign")
           return {
-            signPlaybackV5: (base: string) => ({
-              url: base,
-              headers: { "x-medusa": "fixture" },
-            }),
+            signPlaybackV5: (base: string, params: Record<string, string>) => {
+              if (base.endsWith("/search/tab/v")) {
+                assert.equal(params.query, "同名剧");
+                assert.equal(params.offset, "0");
+                assert.equal(params.tab_type, calls === 2 ? "29" : undefined);
+              }
+              return { url: base, headers: { "x-medusa": "fixture" } };
+            },
           };
         if (path === "../core/safeguards")
           return {
@@ -81,9 +88,11 @@ function setup(
                   assert.equal(request.url, "https://novelquickapp.com/hongguo/ug/pages/video-animation-share?video_id=" + sid);
                   return { status: fallback.shareStatus ?? 200, text: () => fallback.html };
                 }
-                assert.equal(calls, 3);
                 assert.equal(request.url, "https://reading.snssdk.com/reading/bookapi/search/tab/v");
-                return { status: 200, text: () => JSON.stringify(fallback.search) };
+                if (calls === 3)
+                  return { status: fallback.dramaStatus ?? 200, text: () => JSON.stringify(fallback.search) };
+                assert.equal(calls, 4);
+                return { status: fallback.generalStatus ?? 200, text: () => JSON.stringify(fallback.general) };
               }
               assert.equal(
                 request.url,
@@ -266,6 +275,7 @@ const first = "7694138516845890601", second = "7694138516845890602";
 function emptyDetail(options: {
   ids?: readonly string[]; firstVid?: string; seriesId?: string;
   searchCount?: number; shareStatus?: number; missing?: boolean;
+  generalVideos?: object[]; generalStatus?: number; dramaStatus?: number;
 } = {}) {
   const page = {
     BaseResp: { StatusCode: 0 },
@@ -284,7 +294,14 @@ function emptyDetail(options: {
   const args = JSON.stringify([null, 0, page]).replaceAll('"', "&quot;");
   return setup({}, 200, undefined, undefined, {
     html: options.missing ? "<html></html>" : `<div data-fn-args="${args}"></div>`,
-    search, shareStatus: options.shareStatus,
+    search, shareStatus: options.shareStatus, dramaStatus: options.dramaStatus,
+    generalStatus: options.generalStatus,
+    general: {
+      code: 0, search_tabs: [{ tab_type: 11, data: [
+        { book_id: sid, book_data: { title: "同名剧" } },
+        { book_id: "117", cell_data: [{ video_data: options.generalVideos ?? [] }] },
+      ] }],
+    },
   });
 }
 test("详情空正文时核对分享页和剧集搜索，保留完整长 ID，不带入其他页面字段", async () => {
@@ -295,6 +312,51 @@ test("详情空正文时核对分享页和剧集搜索，保留完整长 ID，�
   assert.deepEqual(Array.from(a.video_list, (e: any) => [e.vid, e.vid_index]), [[first, 1], [second, 2]]);
   assert.ok(!JSON.stringify(a).includes("must-not-leak"));
   assert.deepEqual(client.counts(), { calls: 3, devices: 2 });
+});
+
+const otherSeason = "7694138516845890587";
+const generalVideo = {
+  series_id: sid, title: "同名剧", vid: second,
+  video_detail: { series_id_str: sid, first_vid: first, episode_cnt: 2 },
+};
+test("分类未命中时仅补查一次综合搜索，按作品和首集 ID 核实同名剧", async () => {
+  const client = emptyDetail({
+    seriesId: otherSeason,
+    generalVideos: [
+      { series_id: otherSeason, title: "同名剧", episode_cnt: 2 },
+      generalVideo,
+    ],
+  });
+  const [a, b] = await Promise.all([client.read(sid), client.read(sid)]);
+  assert.equal(a, b);
+  assert.equal(a.series_id, sid);
+  assert.equal(a.episode_cnt, 2);
+  assert.deepEqual(Array.from(a.video_list, (ep: any) => ep.vid), [first, second]);
+  assert.deepEqual(client.counts(), { calls: 4, devices: 3 });
+});
+test("综合搜索拒绝同名错剧、内外 ID 冲突、首集缺失或不符及集数冲突", async () => {
+  for (const [video, code] of [
+    [{ ...generalVideo, series_id: otherSeason }, "MISMATCH"],
+    [{ ...generalVideo, video_detail: { ...generalVideo.video_detail, series_id_str: otherSeason } }, "MISMATCH"],
+    [{ ...generalVideo, vid: first, video_detail: { episode_cnt: 2 } }, "MISMATCH"],
+    [{ ...generalVideo, video_detail: { episode_cnt: 2, first_vid: second } }, "MISMATCH"],
+    [{ ...generalVideo, video_detail: { episode_cnt: 3, first_vid: first } }, "INCOMPLETE"],
+  ] as const) {
+    const client = emptyDetail({ seriesId: otherSeason, generalVideos: [video] });
+    await assert.rejects(client.read(sid), (e: any) => e.safeResponse?.metadata_error === code);
+    assert.equal(client.counts().calls, 4);
+  }
+});
+test("分类已有冲突或限流时不再补查，综合搜索限流触发冷却", async () => {
+  for (const options of [{ firstVid: second }, { searchCount: 3 }, { dramaStatus: 429 }]) {
+    const client = emptyDetail({ ...options, generalVideos: [generalVideo] });
+    await assert.rejects(client.read(sid), /首集|集数|限流/);
+    assert.equal(client.counts().calls, 3);
+  }
+  const client = emptyDetail({ seriesId: otherSeason, generalStatus: 429 });
+  await assert.rejects(client.read(sid), /限流/);
+  await assert.rejects(client.read(sid), /限流/);
+  assert.equal(client.counts().calls, 4);
 });
 test("补查拒绝错剧、错首集、预览列表、重复分集和集数冲突，空页不标为下架", async () => {
   for (const [options, code] of [

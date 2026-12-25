@@ -36,6 +36,43 @@ function sameSeasonTitle(a, b, parseSeason, normalizeTitle) {
   return normalizeTitle(x.base) === normalizeTitle(y.base) && x.season === y.season;
 }
 
+function videoRow(video) {
+  const detail = video?.video_detail;
+  const id = detail?.series_id_str || video?.series_id || detail?.series_id;
+  const title = detail?.series_title || video?.title;
+  const count = Number(detail?.episode_cnt || video?.episode_cnt);
+  if (typeof id !== "string" || !/^\d{8,24}$/.test(id) ||
+      typeof title !== "string" || !title.trim() ||
+      !Number.isSafeInteger(count) || count < 1 || count > 10000) return null;
+  return {
+    series_id: id, title: title.trim(), episode_cnt: count,
+    first_vid: detail?.first_vid, series_status: detail?.series_status,
+    cover: detail?.series_cover || video.cover || "",
+    copyright: video.copyright || detail?.copyright || "",
+    abstract: detail?.series_intro || video.series_intro || "",
+  };
+}
+
+// Only video metadata can confirm a season. A matching book/group ID,
+// highlighted title or preview vid on the surrounding card is insufficient.
+function generalSearchMatch(raw, sid) {
+  const tab = Array.isArray(raw?.search_tabs)
+    && raw.search_tabs.find(t => Number(t?.tab_type) === 11);
+  if (Number(raw?.code) !== 0 || !Array.isArray(tab?.data))
+    throw new Error("红果未返回综合搜索结果");
+  for (const cell of tab.data) {
+    const [match] = searchItems(cell, card => {
+      const video = card.video_data?.[0];
+      if (video?.series_id !== sid) return null;
+      const detail = video.video_detail;
+      if (detail?.series_id != null && detail.series_id !== sid) return null;
+      const row = videoRow(video);
+      return row?.series_id === sid ? row : null;
+    });
+    if (match) return match;
+  }
+}
+
 function parseDramaTab(raw, offset) {
   const tab = Array.isArray(raw?.search_tabs)
     && raw.search_tabs.find(t => Number(t?.tab_type) === 29);
@@ -45,20 +82,8 @@ function parseDramaTab(raw, offset) {
   for (const cell of tab.data) {
     const videos = cell?.video_data;
     for (const video of Array.isArray(videos) ? videos : [videos]) {
-      const detail = video?.video_detail;
-      const id = detail?.series_id_str || video?.series_id || detail?.series_id;
-      const title = detail?.series_title || video?.title;
-      const count = Number(detail?.episode_cnt || video?.episode_cnt);
-      if (typeof id !== "string" || !/^\d{8,24}$/.test(id) ||
-          typeof title !== "string" || !title.trim() ||
-          !Number.isSafeInteger(count) || count < 1 || count > 10000) continue;
-      items.set(id, {
-        series_id: id, title: title.trim(), episode_cnt: count,
-        first_vid: detail?.first_vid, series_status: detail?.series_status,
-        cover: detail?.series_cover || video.cover || "",
-        copyright: video.copyright || detail?.copyright || "",
-        abstract: detail?.series_intro || video.series_intro || "",
-      });
+      const row = videoRow(video);
+      if (row) items.set(row.series_id, row);
     }
   }
   if (tab.data.length && !items.size) throw new Error("红果剧集数据格式异常");
@@ -74,4 +99,4 @@ function parseDramaTab(raw, offset) {
     next,
   };
 }
-module.exports = { searchItems, sameSeasonTitle, parseDramaTab };
+module.exports = { searchItems, sameSeasonTitle, parseDramaTab, generalSearchMatch };
