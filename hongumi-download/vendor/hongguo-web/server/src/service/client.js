@@ -5,12 +5,10 @@
  * 核心语义：稳定设备身份、_rticket 时间戳、x-ss-stub MD5、列表类接口免签、
  * 剧集详情缓存、风控/登录态退避重试。
  *
- * 两处关键架构：
- *  - 签名不走任何外部服务，而是本进程内 PureSign 纯代码计算
- *    （branch==1 时抖动 _rticket 规避，实测服务端返回 code=0）；
- *  - 搜索与分集详情均以 App 签名接口为主，官网数据源（WebSource）兜底：
- *    搜索 App 无结果或请求失败时回落官网搜索页，分集详情 App 失败时
- *    回落官网分集页。
+ * 关键架构：
+ *  - 签名不走任何外部服务，而是由本进程内 medusa-v5 计算
+ *    （内部自动选择服务端接受的分支并抖动 _rticket）；
+ *  - 搜索与分集详情均走 App 签名接口。官网网页数据源已失效，不再作为兜底。
  *
  * 同步 / 异步：纯解析/组装函数保持同步；所有发网络请求的函数写成 async
  * （返回 Promise），串行等待改用 await。
@@ -24,7 +22,6 @@ const Http = require('../util/http');
 const Device = require('../core/device');
 const Safeguards = require('../core/safeguards');
 const PureSign = require('../core/pure-sign');
-const WebSource = require('../service/web-source');
 const SeasonUtil = require('../util/season');
 
 // ==================== 配置装载 ====================
@@ -113,6 +110,9 @@ RANK_NAMES.hot = '漫剧热播榜';
 RANK_NAMES.new = '漫剧新剧榜';
 
 const COMIC_RANK_CELL = '7470092475068071998';
+// 榜单累积缓存的代次：下拉刷新(refresh=true)时 +1，新累积列表落到新 key，
+// 旧代次条目等 TTL 自然过期（缓存无删除接口，代次切换即失效）。
+let rankAccGen = 0;
 
 /** genre -> [req_scene, genre] */
 const GENRES = {};
@@ -172,18 +172,11 @@ const FILTER_STATUS = {};
 
 // ==================== 请求组装 ====================
 
-/** 组装完整 URL（含 base_query、设备身份、_rticket）。 */
-function buildUrl(pathname, extra, rticket) {
-  if (rticket === undefined || rticket === null) rticket = Date.now();
+/** 组装签名用的 query 参数（含 base_query 与设备身份，不含 _rticket）。 */
+function signValues(extra) {
   const q = Object.assign({}, BASE_QUERY);
   if (extra !== null && extra !== undefined) Object.assign(q, extra);
-  q._rticket = String(rticket);
-
-  const parts = [];
-  for (const [k, v] of Object.entries(q)) {
-    parts.push(k + '=' + encodeURIComponent(String(v)));
-  }
-  return 'https://' + HOST + pathname + '?' + parts.join('&');
+  return q;
 }
 
 /** 构造基础请求头与请求体。 */
@@ -197,7 +190,6 @@ function buildHeaders(body) {
   let data = null;
   if (body !== null && body !== undefined) {
     data = Buffer.from(Json.stringify(body));
-    headers['x-ss-stub'] = Crypto.md5HexUpper(data);
     headers['Content-Length'] = String(data.length);
   } else {
     delete headers['Content-Length'];
@@ -206,27 +198,27 @@ function buildHeaders(body) {
 }
 
 /** 单次 API 调用（不含重试）。 */
-async function apiOnce(method, pathname, body, extraQuery, signed) {
-  let url = buildUrl(pathname, extraQuery);
+async function apiOnce(method, pathname, body, extraQuery, signed, host) {
   const built = buildHeaders(body);
   const headers = built.headers;
   const data = built.data;
+  let url = 'https://' + (host || HOST) + pathname;
 
   if (signed) {
-    // 本地纯代码签名（PureSign，算法源自 jackotom/hongguo-drama）。
-    // 注意 branch==1 的签名变体服务端不认（实测 110001），
-    // 需抖动 _rticket 换一个 query 重签，最多 32 次。
-    const khronos = Math.floor(Date.now() / 1000);
-    let rticket = Date.now();
-    let guard = 0;
-    while (PureSign.branchOf(url, data, khronos) === 1 && guard++ < 32) {
-      rticket += 1;
-      url = buildUrl(pathname, extraQuery, rticket);
+    // 签名器自己选分支并生成最终 query：必须用返回的 url 发请求，
+    // 重新拼 URL 会让签名与实际请求不一致。
+    const result = await PureSign.sign(url, signValues(extraQuery), data);
+    url = result.url;
+    Object.assign(headers, result.headers);
+    if (data !== null) headers['x-ss-stub'] = Crypto.md5HexUpper(data);
+  } else {
+    const q = signValues(extraQuery);
+    q._rticket = String(Date.now());
+    const parts = [];
+    for (const [k, v] of Object.entries(q)) {
+      parts.push(k + '=' + encodeURIComponent(String(v)));
     }
-    if (guard >= 32) {
-      Log.warn('签名分支抖动 32 次未避开 branch==1，按当前 URL 签名（可能被服务端拒绝）');
-    }
-    Object.assign(headers, PureSign.sign(url, data, khronos));
+    url += '?' + parts.join('&');
   }
   delete headers['accept-encoding'];
   await Safeguards.throttle().wait();
@@ -242,8 +234,17 @@ async function apiOnce(method, pathname, body, extraQuery, signed) {
   const text = res.text();
   let j;
   try {
+    if (text.trim() === '') {
+      const err = new Safeguards.UpstreamResponseError('上游返回空正文');
+      const diag = Json.obj();
+      diag.http_status = res.status;
+      diag.body_bytes = 0;
+      err.diagnostic = diag;
+      throw err;
+    }
     j = Json.parseObject(text);
   } catch (e) {
+    if (e instanceof Safeguards.UpstreamResponseError) throw e;
     const err = new Safeguards.UpstreamResponseError('上游未返回 JSON');
     const diag = Json.obj();
     diag.http_status = res.status;
@@ -256,14 +257,14 @@ async function apiOnce(method, pathname, body, extraQuery, signed) {
 }
 
 /** 带重试退避 + 登录态刷新的 API 调用。 */
-async function api(method, pathname, body, extraQuery, maxRetries, signed) {
+async function api(method, pathname, body, extraQuery, maxRetries, signed, host) {
   let last = null;
   let attempts = maxRetries;
   let deviceIdRetryUsed = false;
   for (let attempt = 0; attempt < attempts; attempt++) {
     const requestDeviceId = IDENTITY.deviceId;
     try {
-      return await apiOnce(method, pathname, body, extraQuery, signed);
+      return await apiOnce(method, pathname, body, extraQuery, signed, host);
     } catch (e) {
       if (e instanceof Safeguards.AuthExpiredError
           || e instanceof Safeguards.RiskControlError) {
@@ -415,104 +416,16 @@ function parseSearchCell(cellObj) {
   return out;
 }
 
-/** 官网搜索结果转为与 parseSearchCell 相同的条目结构（未知字段留空）。 */
-function webSearchItems(web) {
-  const out = [];
-  for (const w of web) {
-    const row = Json.obj();
-    row.series_id = Json.optStr(w.series_id, '');
-    row.title = Json.optStr(w.series_title, '');
-    row.episode_cnt = Json.optLong(w.episode_cnt, 0);
-    row.score = '';
-    row.play_cnt = 0;
-    row.hot = '';
-    row.copyright = '';
-    row.cover = Json.optStr(w.cover, '');
-    row.tags = [];
-    row.abstract = strip(Json.optStr(w.series_intro, ''), 60);
-    row.vid = '';
-    row.duration = 0;
-    row.horiz_cover = '';
-    out.push(row);
-  }
-  return out;
-}
-
-/**
- * 官网分集结果转为与 parseEpisodeDetail 相同的结构。
- *
- * 官网没有演员表，但分集页内嵌 JSON 里有简介、标签与连载状态，这里透传；
- * 其余数值字段（播放量、追剧数）官网不提供，保留 0。
- * meta.degraded 标记来源为官网降级数据，调用方据此用短 TTL 缓存。
- */
-function webEpisodesToDetail(web) {
-  const sid = Json.optStr(web.series_id, '');
-  const eps = [];
-  for (const eObj of Json.optArr(web.episodes)) {
-    const e = Json.optObj(eObj);
-    if (e === null) continue;
-    const vid = Json.optStr(e.vid, '');
-    const row = Json.obj();
-    row.index = Json.optLong(e.vid_index, 0);
-    row.vid = vid;
-    row.title = Json.optStr(e.title, '');
-    row.duration = 0;
-    row.cover = Json.optStr(e.cover, '');
-    row.comment_count = 0;
-    row.digged_count = 0;
-    // 官网侧标注：该集是否落在网页版限免集数内（仅作展示，
-    // 播放取址已统一走 AppSource，不再据此探测官网直链）
-    row.web_available = e.web_available;
-    eps.push(row);
-  }
-  const meta = Json.obj();
-  meta.series_id = sid;
-  const title = Json.optStr(web.series_title, '');
-  meta.title = title === '' ? sid : title;
-  meta.abstract = Json.optStr(web.series_intro, '');
-  // 官网分集页 SSR 没有制作方字段，留空串以保持 meta 形状一致
-  meta.copyright = Json.optStr(web.copyright, '');
-  meta.episode_cnt = Json.optLong(web.total, eps.length);
-  const st = web.series_status;
-  meta.status = (st === 1 || st === '1') ? '完结' : ((st === 0 || st === '0') ? '连载中' : '');
-  meta.play_cnt = 0;
-  meta.followed_cnt = 0;
-  meta.create_time = 0;
-  meta.cover = Json.optStr(web.cover, '');
-  const tags = [];
-  for (const tObj of Json.optArr(web.tags)) {
-    const t = Json.optStr(tObj, '');
-    if (t !== '') tags.push(t);
-  }
-  meta.category = tags;
-  meta.tags = [];
-  meta.celebrities = [];
-  meta.degraded = true;
+/** 单剧详情请求体，协议对齐 THLRedGuo 的 video_detail/v1。 */
+function episodesBody(seriesId, contentType) {
   const out = Json.obj();
-  out.meta = meta;
-  out.episodes = eps;
-  return out;
-}
-
-/** 剧集详情请求体（image_shrink 为抓包中的固定值）。 */
-const IMAGE_SHRINK = 'W3siaW1hZ2VfdHlwZSI6MywiaW1hZ2Vfd2lkdGgiOjkwMCwic2hyaW5rX3R5cGUiOjN9LHsiaW1hZ2VfdHlwZSI6NCwiaW1hZ2Vfd2lkdGgiOjU0LCJzaHJpbmtfdHlwZSI6NH1d';
-
-function episodesBody(seriesId) {
-  const biz = Json.obj();
-  biz.detail_page_version = 0;
-  biz.disable_digg_stat = false;
-  biz.image_shrink_datas_str = IMAGE_SHRINK;
-  biz.need_all_video_definition = false;
-  biz.need_mp4_align = false;
-  biz.screen_width_px = '900';
-  biz.source = 7;
-  biz.use_os_player = false;
-  biz.use_server_dns = false;
-
-  const out = Json.obj();
-  out.biz_param = biz;
-  out.dr_scene = 'preload';
   out.series_id = String(seriesId);
+  if (contentType > 0) out.content_type = contentType;
+  out.biz_param = {
+    video_id_type: 1,
+    source: 5,
+    detail_page_version: 0,
+  };
   return out;
 }
 
@@ -621,39 +534,42 @@ async function search(query, maxItemsArg) {
  * 上游无结果时返回空页；请求彻底失败（风控 / 网络 / 签名被拒）时抛错，
  * 由调用方决定兜底。
  */
-async function appSearchPage(query, limit, skipN) {
-  // 游标状态可复用：同一关键词的续页从头重抓上游，靠这里的缓存兜住重复请求
-  const ck = Safeguards.cacheKey('searchp', query, limit, skipN);
-  const cached = Safeguards.cacheGet(ck);
-  if (Array.isArray(cached)) {
-    if (cached.length === 3 && Array.isArray(cached[0])) {
-      return new Page(cached[0], cached[1] === true,
-        Json.optInt(cached[2], skipN));
-    }
+/**
+ * 查询松弛候选：上游对部分词（实测「霸道总裁」「霸总」及任何含这两个
+ * 子串的查询）整批扣回不发放——data 全空、passback 越重试越大，重试拿不回。
+ * 只能换等价变体查询。确定性顺序：紧凑形式 → 去首字 → 去尾字 →
+ * 去前两字 → 去后两字 → 倒序/半词反转，最多 6 个候选。
+ */
+function searchRelaxCandidates(query) {
+  const q = String(query).replace(/\s+/g, '');
+  const out = [];
+  const push = (s) => {
+    if (typeof s === 'string' && s.length >= 2 && s !== query && !out.includes(s)) out.push(s);
+  };
+  if (q !== query) push(q);
+  const n = q.length;
+  for (const i of [1, 2]) {
+    if (n - i >= 2) push(q.slice(i));
+    if (n - i >= 2) push(q.slice(0, n - i));
   }
+  if (n === 4) push(q.slice(2) + q.slice(0, 2));
+  else if (n >= 2) push(q.split('').reverse().join(''));
+  return out.slice(0, 6);
+}
 
-  const results = [];
-  const seen = new Set();
-  let offset = 0;
-  let passback = '';
-  let searchId = '';
-  let hasMore = false;
-
-  // 续页要跳过前 skipN 条，只能从头多抓。为免每点一次「加载更多」就
-  // 把上游从头翻一遍，这里把已累积的结果与上游游标按关键词缓存起来，
-  // 后续续页从上次位置接着抓。缓存仅 10 分钟，避免结果集明显变化后仍给旧数据。
-  const ckAll = Safeguards.cacheKey('searchacc', query);
-  const cachedAcc = Safeguards.cacheGet(ckAll);
-  if (Array.isArray(cachedAcc)) {
-    if (cachedAcc.length === 6) {
-      for (const x of (Array.isArray(cachedAcc[0]) ? cachedAcc[0] : [])) results.push(x);
-      for (const o of (Array.isArray(cachedAcc[1]) ? cachedAcc[1] : [])) seen.add(String(o));
-      offset = Json.optInt(cachedAcc[2], 0);
-      passback = Json.optStr(cachedAcc[3], '');
-      searchId = Json.optStr(cachedAcc[4], '');
-      hasMore = cachedAcc[5] === true;
-    }
-  }
+/**
+ * 搜索抓取核心：按综合 tab 分页循环翻页，直到 has_more=false 或达到
+ * 60 页安全上限。state 允许跨调用复用游标（续页续抓）。
+ * 返回累积状态；firstPageCells 记录首页原始格数，供整批扣回检测。
+ */
+async function appSearchCore(query, limit, skipN, state) {
+  const results = state.results;
+  const seen = state.seen;
+  let offset = state.offset;
+  let passback = state.passback;
+  let searchId = state.searchId;
+  let hasMore = state.hasMore;
+  let firstPageCells = 0;
 
   // 连续翻上游直到攒够要交付的那一页（skip 之后的 limit 条）
   const want = skipN + limit;
@@ -687,6 +603,7 @@ async function appSearchPage(query, limit, skipN) {
     const tab = Json.optObj(tabs[0]);
     if (tab === null) { hasMore = false; break; }
     const data = Json.optArr(tab.data);
+    if (page === 0) firstPageCells = data.length;
     for (const cell of data) {
       const item = parseSearchCell(cell);
       if (item === null) continue;
@@ -707,12 +624,57 @@ async function appSearchPage(query, limit, skipN) {
     if (adv <= offset) hasMore = false;   // 游标原地不动 => 无后续
     offset = adv;
   }
+  return { results, seen, offset, passback, searchId, hasMore, firstPageCells };
+}
+
+async function appSearchPage(query, limit, skipN) {
+  // 游标状态可复用：同一关键词的续页从头重抓上游，靠这里的缓存兜住重复请求
+  const ck = Safeguards.cacheKey('searchp', query, limit, skipN);
+  const cached = Safeguards.cacheGet(ck);
+  if (Array.isArray(cached)) {
+    if (cached.length === 3 && Array.isArray(cached[0])) {
+      return new Page(cached[0], cached[1] === true,
+        Json.optInt(cached[2], skipN));
+    }
+  }
+
+  const state = { results: [], seen: new Set(), offset: 0, passback: '', searchId: '', hasMore: false };
+
+  // 续页要跳过前 skipN 条，只能从头多抓。为免每点一次「加载更多」就
+  // 把上游从头翻一遍，这里把已累积的结果与上游游标按关键词缓存起来，
+  // 后续续页从上次位置接着抓。缓存仅 10 分钟，避免结果集明显变化后仍给旧数据。
+  const ckAll = Safeguards.cacheKey('searchacc', query);
+  const cachedAcc = Safeguards.cacheGet(ckAll);
+  if (Array.isArray(cachedAcc)) {
+    if (cachedAcc.length === 6) {
+      for (const x of (Array.isArray(cachedAcc[0]) ? cachedAcc[0] : [])) state.results.push(x);
+      for (const o of (Array.isArray(cachedAcc[1]) ? cachedAcc[1] : [])) state.seen.add(String(o));
+      state.offset = Json.optInt(cachedAcc[2], 0);
+      state.passback = Json.optStr(cachedAcc[3], '');
+      state.searchId = Json.optStr(cachedAcc[4], '');
+      state.hasMore = cachedAcc[5] === true;
+    }
+  }
+
+  let core = await appSearchCore(query, limit, skipN, state);
+
+  // 上游对部分词整批扣回（首页 data 全空且一条也解析不出，重试拿不回）。
+  // 用松弛变体兜底：取第一个有结果的候选，并把游标状态记回原查询的缓存，
+  // 保证同一关键词的「加载更多」续页走同一变体、游标一致。
+  if (core.results.length === 0 && core.firstPageCells === 0 && state.offset === 0) {
+    for (const cand of searchRelaxCandidates(query)) {
+      const alt = await appSearchCore(cand, limit, skipN, {
+        results: [], seen: new Set(), offset: 0, passback: '', searchId: '', hasMore: false,
+      });
+      if (alt.results.length > 0) { core = alt; break; }
+    }
+  }
 
   Safeguards.cacheSet(ckAll, [
-    results.slice(), Array.from(seen), offset, passback, searchId, hasMore], 600);
+    core.results.slice(), Array.from(core.seen), core.offset, core.passback, core.searchId, core.hasMore], 600);
 
   // 丢掉前 skipN 条，只交付之后的那一页（切片逻辑见 Page.slice）
-  const page = Page.slice(results, skipN, limit, hasMore);
+  const page = Page.slice(core.results, skipN, limit, core.hasMore);
   Safeguards.cacheSet(ck, [page.items, page.hasMore, page.nextSkip], 600);
   return page;
 }
@@ -720,80 +682,90 @@ async function appSearchPage(query, limit, skipN) {
 /**
  * 搜索的一页（供「加载更多」续页）。
  *
- * 数据源优先级：App 签名搜索（字段全、有分页游标）-> 官网搜索页
- * （_ROUTER_DATA.searchList，服务端渲染、免签，一次返回全部命中、
- * 无后续页）。App 无结果或请求失败时回落官网；官网也无结果时，若 App
- * 是异常失败则把该异常抛给调用方，否则返回空页。
+ * 数据源：App 签名搜索（字段全、有分页游标）。请求失败（风控 / 网络 /
+ * 签名被拒）时把异常抛给调用方；无结果时返回空页。
  */
 async function searchPage(query, maxItemsArg, skip) {
   const limit = Math.max(1, Math.min(
     maxItemsArg > 0 ? maxItemsArg : Log.envInt('HG_SEARCH_MAX_ITEMS', 20), 40));
   const skipN = Math.max(0, skip);
 
-  // ---- App 签名搜索优先 ----
-  let appError = null;
-  try {
-    const appPage = await appSearchPage(query, limit, skipN);
-    if (appPage.items.length > 0) return appPage;
-  } catch (e) {
-    appError = e;
-    Log.warn('App 搜索失败，回落官网搜索 (' + query + ')：' + e.message);
-  }
-
-  // ---- 官网搜索兜底 ----
-  const ckWeb = Safeguards.cacheKey('websearch', query);
-  let webItems = null;
-  const cachedWeb = Safeguards.cacheGet(ckWeb);
-  if (Array.isArray(cachedWeb)) webItems = cachedWeb;
-  if (webItems === null) {
-    const web = await WebSource.search(query);
-    if (web.length > 0) {
-      webItems = webSearchItems(web);
-      Safeguards.cacheSet(ckWeb, webItems, 600);
-    }
-  }
-  if (webItems !== null && webItems.length > 0) {
-    // 官网一次返回全部命中（约 10 条），没有后续页
-    return Page.slice(webItems, skipN, limit, false);
-  }
-
-  // 两边都无结果：App 是异常失败就把异常抛给调用方，否则返回空页
-  if (appError !== null) throw appError;
+  const appPage = await appSearchPage(query, limit, skipN);
+  if (appPage.items.length > 0) return appPage;
   return Page.slice([], skipN, limit, false);
 }
 
 /**
  * App 详情接口「空 data」时的额外重试次数与间隔。
  *
- * 上游 preload/v1 对约 1/3 的请求返回 HTTP 200 + 空 data（风控软拦截，
- * 与签名无关、也不区分剧）。api() 的重试只处理抛异常的情况，空 data 走不到，
- * 所以在这里补一层：宁可多等 0.8 秒，也别直接回落成「无简介」的官网数据。
+ * 详情接口偶发返回 HTTP 200 + 空 data（瞬时软拦截，与签名无关）。api() 的
+ * 重试只处理抛异常的情况，空 data 走不到，所以在这里补一层：宁可多等 0.8 秒。
+ *
+ * 实测 multi_video_detail/v1 会对多部剧返回 HTTP 200 + 空 body。现改用
+ * video_detail/v1，并按 THLRedGuo aa010245 的恢复策略尝试四个上游域名；
+ * 空响应先换域名，全部落空后仅重试一轮，避免重复打满上游。
+ * 非零业务码按参考实现追加一次 content_type=1002 请求。
  */
-const APP_DETAIL_RETRIES = 2;
+const APP_DETAIL_RETRIES = 1;
 const APP_DETAIL_RETRY_DELAY_MS = 400;
+const APP_DETAIL_PATH = '/novel/player/video_detail/v1/';
+const APP_DETAIL_HOSTS = [
+  'reading.snssdk.com',
+  'api5-normal-sinfonlineb.fqnovel.com',
+  'api5-normal-sinfonlinea.fqnovel.com',
+  'api5-normal.fqnovel.com',
+];
 
-/** 正常详情缓存 6 小时；官网降级数据只存 10 分钟，便于尽快重试 App 链路。 */
+/** 详情缓存 6 小时。 */
 const EPISODE_CACHE_TTL_SEC = 21600;
-const EPISODE_DEGRADED_TTL_SEC = 600;
+
+/** 按顺序尝试详情域名；业务响应无需回退，网络/空响应才切换。 */
+async function requestAppDetail(sid, contentType) {
+  let last = null;
+  for (const host of APP_DETAIL_HOSTS) {
+    try {
+      return await api('POST', APP_DETAIL_PATH,
+        episodesBody(sid, contentType), null, 1, true, host);
+    } catch (e) {
+      last = e;
+      if (!(e instanceof Safeguards.UpstreamResponseError)) throw e;
+    }
+  }
+  throw last === null ? new Error('App 未返回剧集列表') : last;
+}
 
 /** 取 App 详情；空 data 时重试，成功返回解析结果，全部落空才抛错。 */
 async function fetchAppEpisodes(sid) {
   let last = null;
   for (let attempt = 0; attempt <= APP_DETAIL_RETRIES; attempt++) {
     if (attempt > 0) await Safeguards.sleep(APP_DETAIL_RETRY_DELAY_MS);
-    const j = await api('POST', '/novel/player/multi_video_detail/preload/v1',
-      episodesBody(sid), null, 3, true);
-    const data = Json.optObj(j.data);
-    const entry = data === null ? null : Json.optObj(data[sid]);
-    const vd = entry === null ? null : Json.optObj(entry.video_data);
-    const result = parseEpisodeDetail(sid, vd);
-    if (result.episodes.length > 0) return result;
-    last = new Error('App 未返回剧集列表（空 data，疑似风控）');
+    let responseError = null;
+    try {
+      let j = await requestAppDetail(sid, 0);
+      let data = Json.optObj(j.data);
+      let vd = data === null ? null : Json.optObj(data.video_data);
+      let result = parseEpisodeDetail(sid, vd);
+      if (result.episodes.length > 0) return result;
+      if (Json.optInt(j.code, 0) !== 0) {
+        j = await requestAppDetail(sid, 1002);
+        data = Json.optObj(j.data);
+        vd = data === null ? null : Json.optObj(data.video_data);
+        result = parseEpisodeDetail(sid, vd);
+        if (result.episodes.length > 0) return result;
+      }
+      last = new Error('App 未返回剧集列表（空 data，code='
+        + Json.optInt(j.code, 0) + '）');
+    } catch (e) {
+      last = e;
+      if (!(e instanceof Safeguards.UpstreamResponseError)) throw e;
+      responseError = e;
+    }
+    if (responseError === null && last !== null) throw last;
   }
-  throw last;
+  throw last === null ? new Error('App 未返回剧集列表') : last;
 }
 
-/** 取单剧元信息 + 剧集列表（缓存 6 小时）。App 详情失败时回落官网分集页。 */
+/** 取单剧元信息 + 剧集列表（缓存 6 小时）。 */
 async function getEpisodes(seriesId) {
   const sid = String(seriesId);
   const ck = Safeguards.cacheKey('episodes', sid);
@@ -805,28 +777,7 @@ async function getEpisodes(seriesId) {
     Safeguards.cacheSet(ck, result, EPISODE_CACHE_TTL_SEC);
     return result;
   } catch (e) {
-    // App 详情失败（风控 / 网络 / 签名被拒）时回落官网分集页：
-    // 官网只有分集列表，富信息（演员、播放量）缺失，但至少分集可见。
-    // App 失败回落官网是常态（风控空响应等），此处不输出日志避免刷屏；
-    // 仅当官网链路同样失败、确实无法获取剧集信息时，才在下方汇总输出一行
-    // （合并 App 侧与官网侧两个原因，不再分别打印）。
-    let web = null;
-    let webErr = '';
-    try {
-      web = await WebSource.episodes(sid);
-    } catch (e2) {
-      webErr = e2 && e2.message ? e2.message : String(e2);
-    }
-    if (web !== null && web !== undefined) {
-      const result = webEpisodesToDetail(web);
-      // 降级数据只短存：给 App 链路一个尽快重试的机会，避免一次瞬时
-      // 空响应把「无简介」锁死 6 小时。
-      Safeguards.cacheSet(ck, result, EPISODE_DEGRADED_TTL_SEC);
-      return result;
-    }
-    Log.warn('App 与官网分集链路均失败，无法获取剧集信息 (' + sid + ')：'
-      + 'App - ' + e.message + '；官网 - '
-      + (webErr !== '' ? webErr : '未解析到分集数据'));
+    Log.warn('无法获取剧集信息 (' + sid + ')：' + e.message);
     throw e;
   }
 }
@@ -839,7 +790,8 @@ async function getEpisodesBatch(seriesIds, batchSizeArg) {
     const sid = s === null || s === undefined ? '' : String(s).trim();
     if (sid !== '' && !seen.has(sid)) { seen.add(sid); ids.push(sid); }
   }
-  const bs = Math.max(1, Math.min(batchSizeArg > 0 ? batchSizeArg : 20, 20));
+  // 单剧详情协议没有 batch_size；保留参数以兼容现有调用方。
+  void batchSizeArg;
   const out = Json.obj();
   const failed = [];
   const todo = [];
@@ -853,55 +805,25 @@ async function getEpisodesBatch(seriesIds, batchSizeArg) {
     }
   }
 
-  // 批量接口同样会被风控软拦截（HTTP 200 + 缺该 sid 的 video_data）。
-  // 空结果的 sid 进入下一轮重试，而不是直接记 failed —— 否则卡片列表里
-  // 这部剧的简介/标签会一直空着。
-  let pending = todo;
-  for (let round = 0; round <= APP_DETAIL_RETRIES && pending.length > 0; round++) {
-    if (round > 0) await Safeguards.sleep(APP_DETAIL_RETRY_DELAY_MS);
-    const next = [];
-    for (let i = 0; i < pending.length; i += bs) {
-      const batch = pending.slice(i, Math.min(i + bs, pending.length));
-      let j = null;
-      try {
-        j = await api('POST', '/novel/player/multi_video_detail/preload/v1',
-          episodesBody(batch.join(',')), null, 3, true);
-      } catch (e) {
-        for (const sid of batch) {
-          const f = Json.obj();
-          f.series_id = sid;
-          f.error = String(e && e.message !== undefined ? e.message : e);
-          failed.push(f);
-        }
-        continue;
-      }
-      const data = Json.optObj(j.data);
-      for (const sid of batch) {
-        const entry = data === null ? null : Json.optObj(data[sid]);
-        const vd = entry === null ? null : Json.optObj(entry.video_data);
-        if (vd === null || Object.keys(vd).length === 0) {
-          next.push(sid);
-          continue;
-        }
-        const parsed = parseEpisodeDetail(sid, vd);
-        Safeguards.cacheSet(Safeguards.cacheKey('episodes', sid), parsed, EPISODE_CACHE_TTL_SEC);
-        out[sid] = parsed.meta;
-      }
+  // video_detail/v1 只接受单剧 ID，因此串行复用单剧详情链路。
+  for (const sid of todo) {
+    try {
+      const parsed = await fetchAppEpisodes(sid);
+      Safeguards.cacheSet(Safeguards.cacheKey('episodes', sid), parsed, EPISODE_CACHE_TTL_SEC);
+      out[sid] = parsed.meta;
+    } catch (e) {
+      const f = Json.obj();
+      f.series_id = sid;
+      f.error = String(e && e.message !== undefined ? e.message : e);
+      failed.push(f);
     }
-    pending = next;
-  }
-  for (const sid of pending) {
-    const f = Json.obj();
-    f.series_id = sid;
-    f.error = 'empty detail';
-    failed.push(f);
   }
   return [out, failed];
 }
 
 /** 取漫剧榜单。board: recommend / hot / new。 */
-async function rank(board, limit) {
-  const p = await rankPage(board, limit, 0);
+async function rank(board, limit, refresh = false) {
+  const p = await rankPage(board, limit, 0, refresh);
   return p.items;
 }
 
@@ -936,16 +858,19 @@ class RankPage {
  * 上游从头翻一遍，累积结果与去重集合按榜单缓存 10 分钟，后续续页从上次
  * 位置接着抓。
  */
-async function rankPage(board, limit, offsetArg) {
+async function rankPage(board, limit, offsetArg, refresh = false) {
+  if (refresh) rankAccGen += 1; // 下拉刷新：换累积代次，从上游重拉全榜
   const limit1 = Math.max(1, Math.min(limit <= 0 ? 30 : limit, 100));
   const skipN = Math.max(0, offsetArg);
   // 分页视图按 skip 缓存，避免相邻页互相覆盖
   const ck = Safeguards.cacheKey('rankp', board, limit1, skipN);
-  const cached = Safeguards.cacheGet(ck);
-  if (Array.isArray(cached)) {
-    if (cached.length === 3 && Array.isArray(cached[0])) {
-      return new RankPage(cached[0], cached[1] === true,
-        Json.optInt(cached[2], skipN));
+  if (!refresh) {
+    const cached = Safeguards.cacheGet(ck);
+    if (Array.isArray(cached)) {
+      if (cached.length === 3 && Array.isArray(cached[0])) {
+        return new RankPage(cached[0], cached[1] === true,
+          Json.optInt(cached[2], skipN));
+      }
     }
   }
 
@@ -953,7 +878,7 @@ async function rankPage(board, limit, offsetArg) {
   const want = skipN + limit1;
 
   // 累积态：[已抓到的行, 已展示 id, 上游是否还有后续]
-  const ckAcc = Safeguards.cacheKey('rankacc', board);
+  const ckAcc = Safeguards.cacheKey('rankacc', board, String(rankAccGen));
   const results = [];
   const seen = new Set();
   let hasMore = true;
@@ -1035,7 +960,7 @@ async function rankPage(board, limit, offsetArg) {
   const out = results.slice(skipN, skipN + limit1);
   const more = hasMore && out.length >= limit1;
   const next = skipN + out.length;
-  Safeguards.cacheSet(ck, [out, more, next], 1800);
+  Safeguards.cacheSet(ck, [out, more, next], 600);
   return new RankPage(out, more, next);
 }
 
@@ -1390,7 +1315,7 @@ function normalizeCopyright(s) {
 /**
  * 制作方是否视为一致。
  *
- * want 为空表示「当前剧制作方未知」（分享解析、单集播放、官网降级等入口），
+ * want 为空表示「当前剧制作方未知」（分享解析、单集播放等入口），
  * 此时不启用过滤，保留原有全部结果，避免关联剧集按钮直接失效。
  * want 非空时严格匹配：条目没给 copyright 也视为不一致而过滤。
  */
@@ -1539,7 +1464,6 @@ module.exports = {
   sessionHeaders,
   identity,
   parseEpisodeDetail,
-  webEpisodesToDetail,
   search,
   searchPage,
   getEpisodes,

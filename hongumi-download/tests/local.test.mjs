@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +23,33 @@ function engineFor(dir, fail = () => false) { const source = inside(dir, 'source
   episodes: async () => [{ vid: '10000000000001', number: 1 }, { vid: '10000000000002', number: 2 }],
   download: async (_, vid) => { if (fail(vid)) throw Object.assign(new Error('测试上游限制'), { blocked: true }); return source; }, close() {}, reset() {} }; }
 async function idle(queue) { for (let i = 0; i < 300 && queue.busy; i++) await delay(10); assert.equal(queue.busy, false); }
+
+test('download worker saves the original track and stops on empty HTTP 200 with Retry-After', { timeout: 10000 }, async t => {
+  const dir = sandbox(t);
+  fs.writeFileSync(path.join(dir, 'sample.mp4'), mp4());
+  const child = fork(new URL('../src/engine-worker.cjs', import.meta.url), [], {
+    cwd: dir,
+    execArgv: ['--require', fileURLToPath(new URL('./fixtures/upstream.cjs', import.meta.url))],
+    env: { HONGGUO_STREAM_CACHE: dir, HG_DEVICE_ID: '1234567890123456', HONGGUO_SESSION_API_KEY: 'managed-local' },
+  });
+  t.after(() => child.kill());
+  const download = async vid => {
+    const reply = once(child, 'message');
+    child.send({ action: 'download', sourceId: '7481108346636864536', id: vid, vid });
+    return (await reply)[0];
+  };
+  const first = await download('10000000000001');
+  assert.equal(first.error, undefined);
+  assert.equal(first.value, path.join(dir, '10000000000001_best_source.mp4'));
+  assert.deepEqual(fs.readFileSync(first.value), mp4());
+  assert.deepEqual(first.network.map(e => e.host), ['log5-applog-lf.fqnovel.com', 'reading.snssdk.com', 'test.qznovelvod.com']);
+  const denied = await download('10000000000002');
+  assert.equal(denied.blocked, true);
+  assert.equal(denied.network.length, 4);
+  const next = await download('10000000000003');
+  assert.equal(next.blocked, true);
+  assert.deepEqual(next.network, denied.network);
+});
 
 test('paths reject traversal and symlinks; filenames and MP4 structure are checked', t => {
   const dir = sandbox(t);

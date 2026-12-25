@@ -17,6 +17,6 @@ for (const [file, expected] of Object.entries(manifest.sha256)) {
   for (const [, host] of source.matchAll(/https?:\/\/([\w.-]+)/g)) hosts.add(host);
 }
 console.log(JSON.stringify({ repository: manifest.repository, commit: manifest.commit, files: Object.keys(manifest.sha256).length,
-  hashesMatch: !failed, nativeImports: [...imports].sort(), literalURLHosts: [...hosts].sort(),
-  limitation: '哈希与静态入口检查，不等于恶意软件认证；压缩模块仍需人工复核，动态结果见 SECURITY.md。' }, null, 2));
+  localFiles: manifest.localFiles, hashesMatch: !failed, nativeImports: [...imports].sort(), literalURLHosts: [...hosts].sort(),
+  limitation: '仅检查哈希与静态执行入口，动态验证范围见 SECURITY.md。' }, null, 2));
 if (failed) process.exitCode = 1;

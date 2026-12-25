@@ -23,7 +23,10 @@ process.on('message', async message => {
         episodes.length < Number(detail.meta?.episode_cnt || 0)) throw new Error('红果分集不完整或结构不兼容');
       value = episodes.map(e => ({ vid: e.vid, number: Number(e.index) }));
     } else if (message.action === 'download' && /^\d{10,30}$/.test(message.vid)) {
-      value = await Stream.ensureDecrypted(message.vid, 'best', { allowBvc2: true });
+      // Keep the original video track. Queue controls cooldown and manual recovery.
+      value = await Stream.ensureDecrypted(message.vid, 'best', {
+        allowBvc2: true, sourceOriginal: true, noRotate: true,
+      });
     } else throw new Error('引擎操作无效');
     if (network.isBlocked()) throw new Error('上游要求暂停');
     process.send({ id: message.id, value, network: network.events });

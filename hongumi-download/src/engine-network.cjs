@@ -51,13 +51,14 @@ async function send(input, redirects = 0) {
     request.end();
   });
   event.status = result.status;
+  // Stop pending SDK fallbacks too, even when backoff came with an empty HTTP 200.
+  if ([401, 403, 429, 444].includes(result.status) || result.headers['retry-after']?.trim()) {
+    blocked = true;
+    throw Object.assign(new Error('上游要求暂停下载'), { code: 'UPSTREAM_BLOCKED' });
+  }
   const encoding = result.headers['content-encoding'];
   const decode = { gzip: zlib.gunzipSync, deflate: zlib.inflateSync, br: zlib.brotliDecompressSync }[encoding];
   if (decode) { result.body = decode(result.body, { maxOutputLength: 16 * 1024 * 1024 }); delete result.headers['content-encoding']; delete result.headers['content-length']; }
-  if ([401, 403, 429, 444].includes(result.status)) {
-    blocked = true;
-    throw Object.assign(new Error(`上游 HTTP ${result.status}，已暂停下载`), { code: 'UPSTREAM_BLOCKED' });
-  }
   if ([301, 302, 303, 307, 308].includes(result.status) && result.headers.location && input.followRedirect !== false) {
     if (redirects >= 3 || (input.method && input.method !== 'GET')) throw new Error('不允许上游请求重定向');
     const target = allowed(new URL(result.headers.location, u));
