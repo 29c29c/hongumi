@@ -144,21 +144,14 @@ async function shareDetail(sid) {
       if (Number(code) !== 0) throw new Error("公开分享资料业务拒绝");
     }
     const title = typeof series?.title === "string" ? series.title.trim() : "";
-    const count = Number(series?.serial_count);
-    if (!title || title.length > 120 || !Number.isSafeInteger(count) ||
-        count < 1 || count > 10000 || !Array.isArray(ids) || ids.length !== count ||
+    const declared = Number(series?.serial_count);
+    const count = Array.isArray(ids) ? ids.length : 0;
+    if (!title || title.length > 120 || !Number.isSafeInteger(declared) ||
+        count < 1 || declared > 10000 || (declared !== count && declared !== count + 1) ||
         new Set(ids).size !== count ||
         ids.some(id => typeof id !== "string" || !/^\d{8,30}$/.test(id)))
       throw invalid("INCOMPLETE", "分享页分集不完整");
-    const page = await search(title, 0);
-    // A season can be missing from the drama tab but present in general
-    // search. Never override a conflicting first episode or episode count.
-    const match = page.results.find(row => row.series_id === sid)
-      ?? await generalSearchMatch(title, sid);
-    if (!match || match.first_vid !== ids[0])
-      throw invalid("MISMATCH", "公开资料无法确认作品和首集身份");
-    if (match.episode_cnt !== count)
-      throw invalid("INCOMPLETE", "分享页与搜索结果的集数不一致");
+    const match = await verifyChapters(title, sid, ids, declared);
     return {
       series_id: match.series_id,
       series_title: match.title,
@@ -172,6 +165,28 @@ async function shareDetail(sid) {
     };
   }
   throw invalid("EMPTY", "详情为空，分享页未提供可核对的分集");
+}
+
+async function verifyChapters(title, sid, ids, declared) {
+  const page = await search(title, 0);
+  const drama = page.results.find(row => row.series_id === sid);
+  function verify(row) {
+    if (!row || row.first_vid !== ids[0])
+      throw invalid("MISMATCH", "公开资料无法确认作品和首集身份");
+    if (row.episode_cnt !== ids.length)
+      throw invalid("INCOMPLETE", "分享页与搜索结果的集数不一致");
+    return row;
+  }
+
+  // Some share pages report one extra episode. Only trust the actual ID
+  // list if both search tabs independently confirm its length and first ID.
+  if (declared !== ids.length) {
+    if (!drama) throw invalid("INCOMPLETE", "剧集分类无法确认分享页分集数量");
+    verify(drama);
+    verify(await generalSearchMatch(title, sid));
+    return drama;
+  }
+  return verify(drama ?? await generalSearchMatch(title, sid));
 }
 
 async function generalSearchMatch(query, sid) {
