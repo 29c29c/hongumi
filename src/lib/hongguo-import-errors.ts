@@ -1,4 +1,5 @@
 import { AccountError } from "./hongguo-account-rules";
+import { describeMetadataCheck } from "./hongguo-metadata-check";
 import { SourceReadError } from "./upstream";
 export function importFailure(error: unknown, phase: "detail" | "save") {
   let code = "UNKNOWN",
@@ -20,7 +21,7 @@ export function importFailure(error: unknown, phase: "detail" | "save") {
       MISMATCH: "来源返回的作品 ID 不一致，未创建条目",
       UNAVAILABLE: "已下架，无法收录",
     };
-    message = texts[error.code];
+    message = error.check ? describeMetadataCheck(error.check) : texts[error.code];
   } else if (error && typeof error === "object") {
     const value = error as { code?: unknown; name?: unknown };
     if (value.name === "ZodError") {
@@ -43,6 +44,9 @@ export function importFailure(error: unknown, phase: "detail" | "save") {
   }
   return {
     message: `${message}（HG_IMPORT_${code}）`,
-    diagnostic: { phase, code, ...(status ? { httpStatus: status } : {}) },
+    diagnostic: {
+      phase, code, ...(status ? { httpStatus: status } : {}),
+      ...(error instanceof SourceReadError && error.check ? { check: error.check } : {}),
+    },
   };
 }

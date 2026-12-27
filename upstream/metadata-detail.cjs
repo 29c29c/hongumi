@@ -30,9 +30,15 @@ const BASE = {
   language: "zh",
   ac: "wifi",
 };
-function invalid(code, message) {
+function invalid(code, message, reason, counts = {}) {
   const error = new Safeguards.ApiError(message);
   error.safeResponse = { metadata_error: code };
+  if (reason) {
+    const check = { reason };
+    for (const [key, value] of Object.entries(counts))
+      if (Number.isSafeInteger(value) && value >= 0 && value <= 10000) check[key] = value;
+    error.safeResponse.metadata_check = check;
+  }
   return error;
 }
 async function request(endpoint, params, body) {
@@ -135,7 +141,7 @@ async function shareDetail(sid) {
     const ids = data?.chapter_ids;
     if (!series && !ids) continue;
     if (series?.series_id != null && series.series_id !== sid)
-      throw invalid("MISMATCH", "分享页作品身份不匹配");
+      throw invalid("MISMATCH", "分享页作品身份不匹配", "SHARE_ID");
     if (data.BaseResp) {
       const { StatusCode: code, StatusMessage: message } = data.BaseResp;
       Safeguards.checkResponse({ code: Number(code), message });
@@ -146,12 +152,16 @@ async function shareDetail(sid) {
     const title = typeof series?.title === "string" ? series.title.trim() : "";
     const declared = Number(series?.serial_count);
     const count = Array.isArray(ids) ? ids.length : 0;
+    const counts = { declared, listed: count };
     if (!title || title.length > 120 || !Number.isSafeInteger(declared) ||
-        count < 1 || declared > 10000 || (declared !== count && declared !== count + 1) ||
-        new Set(ids).size !== count ||
-        ids.some(id => typeof id !== "string" || !/^\d{8,30}$/.test(id)))
-      throw invalid("INCOMPLETE", "分享页分集不完整");
-    const match = await verifyChapters(title, sid, ids, declared);
+        declared < 1 || declared > 10000 || count < 1 || count > 10000)
+      throw invalid("INCOMPLETE", "分享页分集不完整", "INVALID_SHARE", counts);
+    if (ids.some(id => typeof id !== "string" || !/^\d{8,30}$/.test(id)))
+      throw invalid("INCOMPLETE", "分享页分集 ID 无效", "INVALID_ID", counts);
+    const unique = new Set(ids).size;
+    if (unique !== count)
+      throw invalid("INCOMPLETE", "分享页分集 ID 重复", "DUPLICATE_ID", { ...counts, unique });
+    const match = await verifyChapters(title, sid, ids[0], counts);
     return {
       series_id: match.series_id,
       series_title: match.title,
@@ -167,26 +177,34 @@ async function shareDetail(sid) {
   throw invalid("EMPTY", "详情为空，分享页未提供可核对的分集");
 }
 
-async function verifyChapters(title, sid, ids, declared) {
+async function verifyChapters(title, sid, firstId, counts) {
   const page = await search(title, 0);
-  const drama = page.results.find(row => row.series_id === sid);
-  function verify(row) {
-    if (!row || row.first_vid !== ids[0])
-      throw invalid("MISMATCH", "公开资料无法确认作品和首集身份");
-    if (row.episode_cnt !== ids.length)
-      throw invalid("INCOMPLETE", "分享页与搜索结果的集数不一致");
-    return row;
+  const drama = page.results.find(row => row.series_id === sid || row.conflicting_ids?.includes(sid));
+  const needsBoth = counts.declared !== counts.listed;
+  function verify(row, tab) {
+    counts[tab] = row.episode_cnt;
+    if (row.series_id !== sid || row.conflicting_ids)
+      throw invalid("MISMATCH", "搜索作品身份冲突", "SEARCH_ID", counts);
+    if (!row.first_vid || row.first_vid !== firstId)
+      throw invalid("MISMATCH", "公开资料无法确认首集身份",
+        row.first_vid ? "FIRST_CONFLICT" : "FIRST_MISSING", counts);
+    if (row.episode_cnt !== counts.listed)
+      throw invalid("INCOMPLETE", "分享页与搜索结果的集数不一致", "COUNT_CONFLICT", counts);
   }
 
-  // Some share pages report one extra episode. Only trust the actual ID
-  // list if both search tabs independently confirm its length and first ID.
-  if (declared !== ids.length) {
-    if (!drama) throw invalid("INCOMPLETE", "剧集分类无法确认分享页分集数量");
-    verify(drama);
-    verify(await generalSearchMatch(title, sid));
-    return drama;
+  // Whenever the share page disagrees with itself, require both tabs.
+  // A missing target can be transient. Never retry a conflicting identity.
+  if (drama) {
+    verify(drama, "drama");
+    if (!needsBoth) return drama;
+  } else if (needsBoth) {
+    throw invalid("INCOMPLETE", "剧集分类未命中", "DRAMA_MISS", counts);
   }
-  return verify(drama ?? await generalSearchMatch(title, sid));
+  const general = await generalSearchMatch(title, sid);
+  if (!general)
+    throw invalid("MISMATCH", "搜索未命中", drama ? "GENERAL_MISS" : "SEARCH_MISS", counts);
+  verify(general, "general");
+  return drama ?? general;
 }
 
 async function generalSearchMatch(query, sid) {
@@ -211,14 +229,12 @@ function appDetail(raw) {
   return raw.data && raw.data.video_data;
 }
 function validateDetail(sid, vd) {
-  if (
-    !vd ||
-    String(vd.series_id) !== sid ||
-    typeof vd.series_title !== "string" ||
-    !vd.series_title.trim()
-  )
-    throw invalid("MISMATCH", "公开资料接口作品身份或格式不匹配");
+  if (!vd || typeof vd.series_title !== "string" || !vd.series_title.trim())
+    throw invalid("FORMAT", "公开资料接口未返回有效作品", "INVALID_DETAIL");
+  if (String(vd.series_id) !== sid)
+    throw invalid("MISMATCH", "公开资料接口作品身份不匹配", "DETAIL_ID");
   const count = Number(vd.episode_cnt);
+  const counts = { detail: count, listed: vd.video_list?.length };
   if (
     !Number.isSafeInteger(count) ||
     count < 1 ||
@@ -226,24 +242,21 @@ function validateDetail(sid, vd) {
     !Array.isArray(vd.video_list) ||
     vd.video_list.length !== count
   )
-    throw invalid("INCOMPLETE", "公开资料接口未返回完整分集");
+    throw invalid("INCOMPLETE", "公开资料接口未返回完整分集", "DETAIL_COUNT", counts);
   const vids = new Set(),
     numbers = new Set();
   for (let i = 0; i < vd.video_list.length; i++) {
     const ep = vd.video_list[i];
-    if (
-      !ep ||
-      typeof ep.vid !== "string" ||
-      !/^\d{8,30}$/.test(ep.vid) ||
-      vids.has(ep.vid) ||
-      !Number.isSafeInteger(Number(ep.vid_index)) ||
-      Number(ep.vid_index) < 1 ||
-      Number(ep.vid_index) > count ||
-      numbers.has(Number(ep.vid_index))
-    )
-      throw invalid("FORMAT", "公开资料接口分集身份、编号或顺序异常");
+    if (typeof ep?.vid !== "string" || !/^\d{8,30}$/.test(ep.vid))
+      throw invalid("FORMAT", "公开资料接口分集身份无效", "INVALID_ID", counts);
+    if (vids.has(ep.vid))
+      throw invalid("FORMAT", "公开资料接口分集身份重复", "DUPLICATE_ID", counts);
+    const index = Number(ep.vid_index);
+    if (!Number.isSafeInteger(index) || index < 1 || index > count || numbers.has(index))
+      throw invalid("FORMAT", "公开资料接口分集身份或编号异常",
+        numbers.has(index) ? "DUPLICATE_INDEX" : "INVALID_INDEX", counts);
     vids.add(ep.vid);
-    numbers.add(Number(ep.vid_index));
+    numbers.add(index);
   }
   return vd;
 }

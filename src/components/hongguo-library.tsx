@@ -714,7 +714,13 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
                 {j.items.map((i) => (
                   <p key={i.id}>
                     {i.title} · {states[i.status]}{" "}
-                    {i.error && i.status !== "UNAVAILABLE" ? (
+                    {i.status === "PENDING" && i.error ? (
+                      <span className="muted">
+                        {["PENDING", "RUNNING"].includes(j.status)
+                          ? i.error
+                          : "自动重试已停止，可随本批次手动重试"}
+                      </span>
+                    ) : i.error && i.status !== "UNAVAILABLE" ? (
                       <span className="error">{i.error}</span>
                     ) : null}{" "}
                     {i.seasonId ? (

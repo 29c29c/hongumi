@@ -273,7 +273,7 @@ test("剧集分类独立翻页，不等待凑满十条，保留长 ID 和服务�
 
 const first = "7694138516845890601", second = "7694138516845890602";
 function emptyDetail(options: {
-  ids?: readonly string[]; firstVid?: string; seriesId?: string;
+  ids?: readonly string[]; firstVid?: string; seriesId?: string; outerId?: string;
   searchCount?: number; shareCount?: number; shareStatus?: number; missing?: boolean;
   generalVideos?: object[]; generalStatus?: number; dramaStatus?: number;
 } = {}) {
@@ -285,7 +285,7 @@ function emptyDetail(options: {
   const search = {
     code: 0, search_tabs: [{ tab_type: 29, data: [{ video_data: [
       { series_id: "7694138516845890586", title: "同名剧", episode_cnt: 2 },
-      { video_detail: {
+      { series_id: options.outerId, video_detail: {
         series_id_str: options.seriesId ?? sid, series_title: "同名剧",
         episode_cnt: options.searchCount ?? 2, first_vid: options.firstVid ?? first,
       } },
@@ -319,37 +319,56 @@ const generalVideo = {
   series_id: sid, title: "同名剧", vid: second,
   video_detail: { series_id_str: sid, first_vid: first, episode_cnt: 2 },
 };
-test("分享页标称 164 集，两个搜索分类均确认 163 集时返回实际分集", async () => {
-  const ids = Array.from({ length: 163 }, (_, i) => String(BigInt(first) + BigInt(i)));
-  const client = emptyDetail({
-    ids, shareCount: 164, searchCount: 163,
-    generalVideos: [{
-      ...generalVideo, video_detail: { ...generalVideo.video_detail, episode_cnt: 163 },
-    }],
-  });
-  const detail = await client.read(sid);
-  assert.equal(detail.episode_cnt, 163);
-  assert.deepEqual(Array.from(detail.video_list, (ep: any) => [ep.vid, ep.vid_index]),
-    ids.map((id, i) => [id, i + 1]));
-  assert.equal(client.counts().calls, 4);
+test("标称集数与列表不一致时，两个搜索分类均确认后按实际分集返回", async () => {
+  for (const [shareCount, count] of [[164, 163], [187, 181], [175, 181]]) {
+    const ids = Array.from({ length: count }, (_, i) => String(BigInt(first) + BigInt(i)));
+    const client = emptyDetail({
+      ids, shareCount, searchCount: count,
+      generalVideos: [{
+        ...generalVideo, video_detail: { ...generalVideo.video_detail, episode_cnt: count },
+      }],
+    });
+    const detail = await client.read(sid);
+    assert.equal(detail.episode_cnt, count);
+    assert.deepEqual(Array.from(detail.video_list, (ep: any) => [ep.vid, ep.vid_index]),
+      ids.map((id, i) => [id, i + 1]));
+    assert.equal(client.counts().calls, 4);
+  }
 });
-test("分享页集数冲突时拒绝单方确认、错首集、重复 ID 和更大差异", async () => {
-  const cases: [Parameters<typeof emptyDetail>[0], number, string][] = [
-    [{ shareCount: 4 }, 2, "INCOMPLETE"],
-    [{ shareCount: 1 }, 2, "INCOMPLETE"],
-    [{ ids: [first, first] }, 2, "INCOMPLETE"],
-    [{ seriesId: otherSeason }, 3, "INCOMPLETE"],
-    [{ firstVid: second }, 3, "MISMATCH"],
-    [{ searchCount: 3 }, 3, "INCOMPLETE"],
-    [{ generalVideos: [] }, 4, "MISMATCH"],
-    [{ generalVideos: [{ ...generalVideo, video_detail: { first_vid: second, episode_cnt: 2 } }] }, 4, "MISMATCH"],
-    [{ generalVideos: [{ ...generalVideo, video_detail: { first_vid: first, episode_cnt: 3 } }] }, 4, "INCOMPLETE"],
+test("集数不一致时拒绝单方确认、错首集和重复 ID，区分缺少搜索结果与明确冲突", async () => {
+  const cases: [Parameters<typeof emptyDetail>[0], number, string, string][] = [
+    [{ shareCount: 0 }, 2, "INCOMPLETE", "INVALID_SHARE"],
+    [{ shareCount: 10001 }, 2, "INCOMPLETE", "INVALID_SHARE"],
+    [{ ids: [] }, 2, "INCOMPLETE", "INVALID_SHARE"],
+    [{ ids: [first, first] }, 2, "INCOMPLETE", "DUPLICATE_ID"],
+    [{ seriesId: otherSeason }, 3, "INCOMPLETE", "DRAMA_MISS"],
+    [{ seriesId: otherSeason, outerId: sid }, 3, "MISMATCH", "SEARCH_ID"],
+    [{ firstVid: second }, 3, "MISMATCH", "FIRST_CONFLICT"],
+    [{ searchCount: 3 }, 3, "INCOMPLETE", "COUNT_CONFLICT"],
+    [{ generalVideos: [] }, 4, "MISMATCH", "GENERAL_MISS"],
+    [{ shareCount: 2, seriesId: otherSeason, generalVideos: [] }, 4, "MISMATCH", "SEARCH_MISS"],
+    [{ generalVideos: [{ ...generalVideo, video_detail: { first_vid: second, episode_cnt: 2 } }] }, 4, "MISMATCH", "FIRST_CONFLICT"],
+    [{ generalVideos: [{ ...generalVideo, video_detail: { ...generalVideo.video_detail, series_id: otherSeason } }] }, 4, "MISMATCH", "SEARCH_ID"],
   ];
-  for (const [options, calls, code] of cases) {
-    const client = emptyDetail({ shareCount: 3, generalVideos: [generalVideo], ...options });
-    await assert.rejects(client.read(sid), (e: any) => e.safeResponse?.metadata_error === code);
+  for (const [options, calls, code, reason] of cases) {
+    const client = emptyDetail({ shareCount: 8, generalVideos: [generalVideo], ...options });
+    await assert.rejects(client.read(sid), (e: any) =>
+      e.safeResponse?.metadata_error === code && e.safeResponse.metadata_check?.reason === reason);
     assert.equal(client.counts().calls, calls);
   }
+});
+test("集数冲突返回受限的各来源计数，不传递页面原文", async () => {
+  const client = emptyDetail({
+    shareCount: 8, generalVideos: [{ ...generalVideo,
+      video_detail: { ...generalVideo.video_detail, episode_cnt: 3 } }],
+  });
+  await assert.rejects(client.read(sid), (e: any) => {
+    assert.deepEqual(JSON.parse(JSON.stringify(e.safeResponse)), {
+      metadata_error: "INCOMPLETE",
+      metadata_check: { reason: "COUNT_CONFLICT", declared: 8, listed: 2, drama: 2, general: 3 },
+    });
+    return true;
+  });
 });
 test("分类未命中时仅补查一次综合搜索，按作品和首集 ID 核实同名剧", async () => {
   const client = emptyDetail({

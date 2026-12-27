@@ -44,8 +44,12 @@ function videoRow(video) {
   if (typeof id !== "string" || !/^\d{8,24}$/.test(id) ||
       typeof title !== "string" || !title.trim() ||
       !Number.isSafeInteger(count) || count < 1 || count > 10000) return null;
+  const conflicts = [video.series_id, detail?.series_id]
+    .filter(value => value != null && value !== id);
   return {
     series_id: id, title: title.trim(), episode_cnt: count,
+    ...(conflicts.length ? { conflicting_ids: conflicts.filter(value =>
+      typeof value === "string" && /^\d{8,24}$/.test(value)) } : {}),
     first_vid: detail?.first_vid, series_status: detail?.series_status,
     cover: detail?.series_cover || video.cover || "",
     copyright: video.copyright || detail?.copyright || "",
@@ -63,11 +67,9 @@ function generalSearchMatch(raw, sid) {
   for (const cell of tab.data) {
     const [match] = searchItems(cell, card => {
       const video = card.video_data?.[0];
-      if (video?.series_id !== sid) return null;
-      const detail = video.video_detail;
-      if (detail?.series_id != null && detail.series_id !== sid) return null;
+      if (!video?.series_id) return null;
       const row = videoRow(video);
-      return row?.series_id === sid ? row : null;
+      return row?.series_id === sid || row?.conflicting_ids?.includes(sid) ? row : null;
     });
     if (match) return match;
   }

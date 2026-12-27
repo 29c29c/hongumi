@@ -742,16 +742,33 @@ async function syncPage(job: HongguoJob, adapter: AccountAdapter) {
     { timeout: 30000 },
   );
 }
+// IMPORT jobs use phase for the retry round and seen for the pending IDs
+// deferred this round. Finish other items before releasing the job to wait.
+const searchRetryDelays = [60_000, 300_000];
 async function importItem(job: HongguoJob, adapter: AccountAdapter) {
   const binding = await db.hongguoBinding.findUnique({
     where: { id: job.bindingId },
   });
   if (!binding) return;
   const item = await db.hongguoImportItem.findFirst({
-    where: { jobId: job.id, status: "PENDING" },
+    where: { jobId: job.id, status: "PENDING", sourceId: { notIn: job.seen } },
     orderBy: { id: "asc" },
   });
   if (!item) {
+    if (job.seen.length && job.phase < searchRetryDelays.length) {
+      await db.hongguoJob.updateMany({
+        where: { id: job.id, lease: job.lease, status: "RUNNING" },
+        data: {
+          status: "PENDING",
+          phase: { increment: 1 },
+          seen: [],
+          availableAt: new Date(Date.now() + searchRetryDelays[job.phase]),
+          lease: null,
+          lockedUntil: null,
+        },
+      });
+      return;
+    }
     const failures = await db.hongguoImportItem.count({
       where: { jobId: job.id, status: { in: ["FAILED", "UNAVAILABLE"] } },
     });
@@ -853,7 +870,11 @@ async function importItem(job: HongguoJob, adapter: AccountAdapter) {
       ["NETWORK", "RATE", "RISK", "AUTH"].includes(e.kind)
     )
       throw e;
-    // Persist only the fixed diagnostic message, never an arbitrary upstream/DB error.
+    const missed = phase === "detail" && e instanceof SourceReadError &&
+      ((e.code === "MISMATCH" && (e.check?.reason === "SEARCH_MISS" || e.check?.reason === "GENERAL_MISS")) ||
+        (e.code === "INCOMPLETE" && e.check?.reason === "DRAMA_MISS"));
+    const deferred = missed && job.phase < searchRetryDelays.length;
+    // Persist only fixed diagnostics, never an arbitrary upstream/DB error.
     await db.$transaction(async (tx) => {
       await lockUser(tx, binding.userId);
       if (
@@ -865,17 +886,18 @@ async function importItem(job: HongguoJob, adapter: AccountAdapter) {
       await tx.hongguoImportItem.update({
         where: { id: item.id },
         data: {
-          status:
-            e instanceof SourceReadError && e.code === "UNAVAILABLE"
-              ? "UNAVAILABLE"
-              : "FAILED",
-          error: failure.message,
+          status: deferred ? "PENDING"
+            : e instanceof SourceReadError && e.code === "UNAVAILABLE" ? "UNAVAILABLE" : "FAILED",
+          error: deferred
+            ? `${failure.message}，等待第 ${job.phase + 1}/${searchRetryDelays.length} 次自动重试`
+            : missed ? `${failure.message}，自动重试已用尽` : failure.message,
         },
       });
       await tx.hongguoJob.update({
         where: { id: job.id },
         data: {
           status: "PENDING",
+          ...(deferred ? { seen: { push: item.sourceId } } : {}),
           error: null,
           attempts: 0,
           lease: null,

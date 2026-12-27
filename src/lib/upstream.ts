@@ -1,3 +1,4 @@
+import { parseMetadataCheck, type MetadataCheck } from "./hongguo-metadata-check";
 import { quarterRequestCheckpoint, QuarterPausedError } from "./quarter-control";
 import { z } from "zod";
 import { searchQueries, titleRelevance } from "./search-plan";
@@ -28,7 +29,14 @@ export type SourceDetail = SourceSeason & {
   }[];
 };
 export class SourceReadError extends Error {
-  constructor(public code: "HTTP" | "NETWORK" | "EMPTY" | "FORMAT" | "INCOMPLETE" | "MISMATCH" | "UNAVAILABLE" | "RATE", message: string, public status?: number) { super(message); }
+  constructor(
+    public code: "HTTP" | "NETWORK" | "EMPTY" | "FORMAT" | "INCOMPLETE" | "MISMATCH" | "UNAVAILABLE" | "RATE",
+    message: string,
+    public status?: number,
+    public check?: MetadataCheck,
+  ) {
+    super(message);
+  }
 }
 let cachedKey = "";
 const sourceId = z
@@ -87,16 +95,20 @@ async function request(
     });
     if (res.status === 401 || res.status === 403) cachedKey = "";
     if (!res.ok) {
+      let check: MetadataCheck | undefined;
       let code: SourceReadError["code"] = res.status === 429 ? "RATE" : "HTTP";
       try {
         const body=await res.json(),safe=body?.safe_response;
         if (res.status === 429 || safe?.known_risk_code === true || safe?.risk_keyword === true || safe?.device_id_rejected === true)
           code = "RATE";
         else if (res.status === 502 &&
-          ["EMPTY", "FORMAT", "INCOMPLETE", "MISMATCH", "UNAVAILABLE"].includes(safe?.metadata_error))
+          ["EMPTY", "FORMAT", "INCOMPLETE", "MISMATCH", "UNAVAILABLE"].includes(safe?.metadata_error)) {
           code = safe.metadata_error;
+          if (["INCOMPLETE", "MISMATCH", "FORMAT"].includes(code))
+            check = parseMetadataCheck(safe.metadata_check);
+        }
       } catch {}
-      throw new SourceReadError(code,`红果数据服务暂不可用：HTTP ${res.status}`,res.status);
+      throw new SourceReadError(code, `红果数据服务暂不可用：HTTP ${res.status}`, res.status, check);
     }
     const data = await res.json();
     if (!data || typeof data !== "object" || data.error || data.ok === false)
@@ -145,7 +157,7 @@ export async function detailSource(id: string, options: { skipIdentity?: boolean
   const meta = z.record(z.string(), z.unknown()).parse(data.meta);
   if (!Array.isArray(data.episodes)) throw new SourceReadError("FORMAT", "红果分集响应格式异常");
   const item = sourceItem(meta);
-  if (item.sourceId !== id) throw new SourceReadError("MISMATCH", "红果条目 ID 不一致");
+  if (item.sourceId !== id) throw new SourceReadError("MISMATCH", "红果条目 ID 不一致", undefined, { reason: "DETAIL_ID" });
   if (/已下架|已删除|已失效|资源不存在|作品不存在/.test(string(meta.status))
     || /^(?:(?:该|本)?(?:作品|短剧|剧集|视频|资源))?(?:已下架|已删除|已失效|不存在)[！!。.]?$/.test(item.title.trim()))
     throw new SourceReadError("UNAVAILABLE", "上游条目已不可用，已保留本地资料");
@@ -155,15 +167,18 @@ export async function detailSource(id: string, options: { skipIdentity?: boolean
     title: string(ep.title),
     duration: integer(ep.duration),
   }));
-  if (
-    episodes.length < item.episodeCount ||
-    episodes.length === 0 ||
-    new Set(episodes.map((e) => e.number)).size !== episodes.length ||
-    new Set(episodes.map((e) => e.sourceId)).size !== episodes.length ||
-    episodes.some((e, i) => e.number !== i + 1)
-  )
+  const listed = episodes.length;
+  const unique = new Set(episodes.map((e) => e.sourceId)).size;
+  let reason: MetadataCheck["reason"] | undefined;
+  if (!listed || (item.episodeCount && listed !== item.episodeCount)) reason = "DETAIL_COUNT";
+  else if (unique !== listed) reason = "DUPLICATE_ID";
+  else if (new Set(episodes.map((e) => e.number)).size !== listed) reason = "DUPLICATE_INDEX";
+  else if (episodes.some((e, i) => e.number !== i + 1)) reason = "INVALID_INDEX";
+  if (reason)
     throw new SourceReadError(
-      "INCOMPLETE", `分集不完整或编号重复：返回 ${episodes.length} 集 / 标称 ${item.episodeCount} 集`,
+      "INCOMPLETE", `分集不完整或编号重复：返回 ${listed} 集 / 标称 ${item.episodeCount} 集`,
+      undefined, parseMetadataCheck({ reason, detail: item.episodeCount, listed,
+        ...(unique !== listed ? { unique } : {}) }),
     );
   const identity = options.skipIdentity ? undefined : await sourceIdentity(id);
   return {

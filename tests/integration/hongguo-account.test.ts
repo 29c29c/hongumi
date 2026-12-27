@@ -1295,3 +1295,72 @@ test("元数据服务 502 保留未处理项并退避，不把整批盲目标为
   assert.ok(!logs[0].includes("private raw response"));
   await unbindHongguo(alice);
 });
+
+test("搜索未命中让其他作品先行，延迟两轮后只保留仍失败的项，真实冲突不重试", async () => {
+  const { SourceReadError } = await import("../../src/lib/upstream");
+  const candidates = Array.from({ length: 4 }, (_, i) => "990429388079918610" + i);
+  await bind();
+  try {
+    await sync({
+      ...adapter,
+      page: async () => ({
+        items: candidates.map(id => item(id)), next: null, complete: true, unresolved: 0,
+      }),
+    });
+    const rows = (await hongguoLibrary(alice, { catalogued: "no" })).rows;
+    const { jobId } = await requestHongguoImport(alice, rows.map(r => r.id));
+    const snapshot = () => db.hongguoJob.findUniqueOrThrow({
+      where: { id: jobId }, include: { items: { orderBy: { id: "asc" } } },
+    });
+    const [later, missing, conflict, readyNow] = (await snapshot()).items;
+    const reads: string[] = [];
+    const importer: AccountAdapter = {
+      ...adapter,
+      detail: async (id) => {
+        const retry = reads.includes(id);
+        reads.push(id);
+        if (id === later.sourceId && !retry)
+          throw new SourceReadError("MISMATCH", "private", 502, { reason: "SEARCH_MISS" });
+        if (id === missing.sourceId)
+          throw new SourceReadError("INCOMPLETE", "private", 502,
+            { reason: "DRAMA_MISS", declared: 187, listed: 181 });
+        if (id === conflict.sourceId)
+          throw new SourceReadError("MISMATCH", "private", 502, { reason: "FIRST_CONFLICT" });
+        const detail = await adapter.detail(id, { skipIdentity: true });
+        detail.episodes[0].sourceId = id + "1";
+        return detail;
+      },
+    };
+    for (let i = 0; i < 4; i++) await step(importer);
+    const first = await snapshot();
+    assert.deepEqual(first.items.map(i => i.status), ["PENDING", "PENDING", "FAILED", "DONE"]);
+    assert.match(first.items[0].error!, /第 1\/2 次自动重试/);
+    assert.match(first.items[2].error!, /首集 ID/);
+    assert.deepEqual(reads, [later, missing, conflict, readyNow].map(i => i.sourceId));
+    for (const [round, delay] of [[1, 60000], [2, 300000]]) {
+      const start = Date.now();
+      await step(importer);
+      const waiting = await snapshot();
+      assert.equal(waiting.phase, round);
+      assert.ok(waiting.availableAt.getTime() >= start + delay);
+      assert.equal(waiting.lease, null);
+      const before = reads.length;
+      await processHongguoJobs(importer);
+      assert.equal(reads.length, before);
+      if (round === 1) await step(importer);
+      await step(importer);
+    }
+    await step(importer);
+    const result = await snapshot();
+    assert.equal(result.status, "PARTIAL");
+    assert.deepEqual(result.items.map(i => i.status), ["DONE", "FAILED", "FAILED", "DONE"]);
+    assert.equal(result.items[0].error, null);
+    assert.match(result.items[1].error!, /187 集.*181 集.*自动重试已用尽/);
+    assert.doesNotMatch(JSON.stringify(result.items), /private/);
+    assert.deepEqual(reads.slice(4), [later.sourceId, missing.sourceId, missing.sourceId]);
+  } finally {
+    await unbindHongguo(alice);
+    await db.catalogJob.deleteMany({ where: { sourceId: { in: candidates } } });
+    await db.season.deleteMany({ where: { sourceId: { in: candidates } } });
+  }
+});

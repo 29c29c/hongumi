@@ -81,3 +81,39 @@ test("数据服务的分集完整性与限流诊断跨 HTTP 边界保留，原�
     else process.env.HONGGUO_API_KEY = key;
   }
 });
+
+test("跨服务显示分集核验原因与各来源集数，只接受固定原因和有效计数", async () => {
+  const { detailSource } = await import("../src/lib/upstream");
+  const original = globalThis.fetch, key = process.env.HONGGUO_API_KEY;
+  process.env.HONGGUO_API_KEY = "fixture";
+  try {
+    for (const [check, expected] of [
+      [{ reason: "COUNT_CONFLICT", declared: 187, listed: 181, drama: 181, general: 182 },
+        /分享页标称 187 集，分集列表 181 集，剧集分类 181 集，综合搜索 182 集/],
+      [{ reason: "DUPLICATE_ID", listed: 181, unique: 180 }, /分集 ID 重复，分集列表 181 集，去重后 180 集/],
+      [{ reason: "DRAMA_MISS", declared: 187, listed: 181 }, /剧集分类暂未找到这部作品/],
+      [{ reason: "private text" }, /来源分集不完整/],
+      [{ reason: "DRAMA_MISS", listed: "private" }, /来源分集不完整/],
+      [{ reason: "DRAMA_MISS", declared: 10001 }, /来源分集不完整/],
+    ] as const) {
+      globalThis.fetch = async () => Response.json({
+        detail: "private raw response",
+        safe_response: {
+          metadata_error: "INCOMPLETE",
+          metadata_check: { ...check, title: "private title" },
+        },
+      }, { status: 502 });
+      await assert.rejects(detailSource("7694138516845890585"), (err) => {
+        const failure = importFailure(err, "detail");
+        assert.match(failure.message, expected);
+        assert.match(failure.message, /HG_IMPORT_SOURCE_INCOMPLETE/);
+        assert.doesNotMatch(JSON.stringify(failure), /private/);
+        return true;
+      });
+    }
+  } finally {
+    globalThis.fetch = original;
+    if (key === undefined) delete process.env.HONGGUO_API_KEY;
+    else process.env.HONGGUO_API_KEY = key;
+  }
+});
