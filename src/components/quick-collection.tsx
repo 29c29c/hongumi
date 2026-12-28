@@ -10,16 +10,16 @@ export default function QuickCollection({
   title,
   status,
   isPrivate,
-  onSaved,
+  saveAction = submit,
 }: {
   type: "season" | "novel";
   id: string;
   title: string;
   status?: WatchStatus;
   isPrivate: boolean;
-  onSaved?: () => Promise<void>;
+  saveAction?: typeof submit;
 }) {
-  const [state, action, pending] = useActionState(submit, {}),
+  const [state, action, pending] = useActionState(saveAction, {}),
     [open, setOpen] = useState(false),
     [up, setUp] = useState(false);
   const root = useRef<HTMLDivElement>(null),
@@ -32,11 +32,8 @@ export default function QuickCollection({
     setOpen(true);
   }
   useEffect(() => {
-    if (state.message) {
-      setOpen(false);
-      void onSaved?.().catch(() => {});
-    }
-  }, [state, onSaved]);
+    if (state.message || state.error) setOpen(false);
+  }, [state]);
   useEffect(() => {
     if (!open) return;
     const close = (event: PointerEvent) => {
@@ -52,7 +49,9 @@ export default function QuickCollection({
       onMouseEnter={() => {
         if (matchMedia("(hover: hover)").matches) show();
       }}
-      onMouseLeave={() => setOpen(false)}
+      onMouseLeave={() => {
+        if (matchMedia("(hover: hover)").matches) setOpen(false);
+      }}
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false);
       }}

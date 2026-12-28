@@ -12,6 +12,7 @@ function setup(
   fallback?: {
     html: string; search: object; shareStatus?: number;
     general: object; generalStatus?: number; dramaStatus?: number;
+    officialHtml?: string; officialStatus?: number;
   },
 ) {
   let calls = 0,
@@ -87,6 +88,10 @@ function setup(
                 if (calls === 2) {
                   assert.equal(request.url, "https://novelquickapp.com/hongguo/ug/pages/video-animation-share?video_id=" + sid);
                   return { status: fallback.shareStatus ?? 200, text: () => fallback.html };
+                }
+                if (calls === 5) {
+                  assert.equal(request.url, "https://hongguoduanju.com/player/" + sid);
+                  return { status: fallback.officialStatus ?? 200, text: () => fallback.officialHtml ?? "" };
                 }
                 assert.equal(request.url, "https://reading.snssdk.com/reading/bookapi/search/tab/v");
                 if (calls === 3)
@@ -276,6 +281,7 @@ function emptyDetail(options: {
   ids?: readonly string[]; firstVid?: string; seriesId?: string; outerId?: string;
   searchCount?: number; shareCount?: number; shareStatus?: number; missing?: boolean;
   generalVideos?: object[]; generalStatus?: number; dramaStatus?: number;
+  officialHtml?: string; officialStatus?: number;
 } = {}) {
   const page = {
     BaseResp: { StatusCode: 0 },
@@ -296,6 +302,7 @@ function emptyDetail(options: {
     html: options.missing ? "<html></html>" : `<div data-fn-args="${args}"></div>`,
     search, shareStatus: options.shareStatus, dramaStatus: options.dramaStatus,
     generalStatus: options.generalStatus,
+    officialHtml: options.officialHtml, officialStatus: options.officialStatus,
     general: {
       code: 0, search_tabs: [{ tab_type: 11, data: [
         { book_id: sid, book_data: { title: "同名剧" } },
@@ -346,7 +353,7 @@ test("集数不一致时拒绝单方确认、错首集和重复 ID，区分缺�
     [{ firstVid: second }, 3, "MISMATCH", "FIRST_CONFLICT"],
     [{ searchCount: 3 }, 3, "INCOMPLETE", "COUNT_CONFLICT"],
     [{ generalVideos: [] }, 4, "MISMATCH", "GENERAL_MISS"],
-    [{ shareCount: 2, seriesId: otherSeason, generalVideos: [] }, 4, "MISMATCH", "SEARCH_MISS"],
+    [{ shareCount: 2, seriesId: otherSeason, generalVideos: [] }, 5, "MISMATCH", "SEARCH_MISS"],
     [{ generalVideos: [{ ...generalVideo, video_detail: { first_vid: second, episode_cnt: 2 } }] }, 4, "MISMATCH", "FIRST_CONFLICT"],
     [{ generalVideos: [{ ...generalVideo, video_detail: { ...generalVideo.video_detail, series_id: otherSeason } }] }, 4, "MISMATCH", "SEARCH_ID"],
   ];
@@ -426,4 +433,44 @@ test("补查拒绝错剧、错首集、预览列表、重复分集和集数冲�
   await assert.rejects(limited.read(sid), /限流/);
   await assert.rejects(limited.read(sid), /限流/);
   assert.equal(limited.counts().calls, 2);
+});
+
+function officialHtml(id = sid, firstVid = first, count = 2) {
+  const payload = { loaderData: { "player_(series_id)/page": {
+    series_id: sid,
+    seriesDetail: { series_id: id, episode_cnt: count, vid_list: ["preview-key"] },
+    accessibleEpisodeTargets: { "preview-key": firstVid },
+    comment: '}; " { must-not-leak',
+  } } };
+  return `<script>window._ROUTER_DATA = ${JSON.stringify(payload)}; throw Error("not executed");</script>`;
+}
+test("两个搜索均未命中时按原作品 ID 核验官网，仅按分享页完整列表编号", async () => {
+  const client = emptyDetail({ seriesId: otherSeason, officialHtml: officialHtml() });
+  const row = await client.read(sid);
+  assert.equal(row.series_id, sid);
+  assert.deepEqual(Array.from(row.video_list, (ep: any) => ep.vid), [first, second]);
+  assert.doesNotMatch(JSON.stringify(row), /preview-key|must-not-leak/);
+  assert.equal(client.counts().calls, 5);
+});
+test("官网身份、首集或集数冲突不能入库，官网缺少证据时保留搜索重试", async () => {
+  for (const [html, reason] of [
+    [officialHtml(otherSeason), "OFFICIAL_ID"],
+    [officialHtml(sid, second), "OFFICIAL_FIRST"],
+    [officialHtml(sid, first, 3), "OFFICIAL_COUNT"],
+    [officialHtml(sid, ""), "SEARCH_MISS"],
+    ["<script>window._ROUTER_DATA={bad}</script>", "SEARCH_MISS"],
+  ]) {
+    const client = emptyDetail({ seriesId: otherSeason, officialHtml: html });
+    await assert.rejects(client.read(sid), (e: any) =>
+      e.safeResponse.metadata_check.reason === reason);
+  }
+  for (const officialStatus of [302, 404, 503]) {
+    const client = emptyDetail({ seriesId: otherSeason, officialStatus, officialHtml: officialHtml() });
+    await assert.rejects(client.read(sid), (e: any) =>
+      e.safeResponse.metadata_check.reason === "SEARCH_MISS");
+  }
+  const limited = emptyDetail({ seriesId: otherSeason, officialStatus: 429 });
+  await assert.rejects(limited.read(sid), /限流/);
+  await assert.rejects(limited.read(sid), /限流/);
+  assert.equal(limited.counts().calls, 5);
 });

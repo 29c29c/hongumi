@@ -5,7 +5,10 @@ import { z } from "zod";
 const reasons = {
   DRAMA_MISS: "剧集分类暂未找到这部作品，无法交叉核对集数",
   GENERAL_MISS: "综合搜索暂未找到这部作品，无法交叉核对集数",
-  SEARCH_MISS: "剧集分类和综合搜索均未找到这部作品",
+  SEARCH_MISS: "两类搜索均未命中，官网也未能核实这部作品",
+  OFFICIAL_ID: "官网作品 ID 与片单不一致",
+  OFFICIAL_FIRST: "官网首集 ID 与分享页不一致",
+  OFFICIAL_COUNT: "官网集数与分享页分集列表不一致",
   SHARE_ID: "分享页作品 ID 与片单不一致",
   DETAIL_ID: "详情作品 ID 与片单不一致",
   SEARCH_ID: "搜索结果中的作品 ID 相互冲突",
@@ -27,11 +30,12 @@ const labels = {
   unique: "去重后",
   drama: "剧集分类",
   general: "综合搜索",
+  official: "红果官网",
 };
 const count = z.number().int().min(0).max(10000).optional();
 const schema = z.object({
   reason: z.enum(Object.keys(reasons) as (keyof typeof reasons)[]),
-  declared: count, detail: count, listed: count, unique: count, drama: count, general: count,
+  declared: count, detail: count, listed: count, unique: count, drama: count, general: count, official: count,
 });
 export type MetadataCheck = z.infer<typeof schema>;
 

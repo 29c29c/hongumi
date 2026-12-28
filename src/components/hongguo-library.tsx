@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import QuickCollection from "./quick-collection";
 import type { WatchStatus } from "@prisma/client";
+import type { FormState } from "@/app/actions";
 const labels: Record<string, string> = {
   favorite: "收藏",
   reservation: "预约",
@@ -145,6 +146,32 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
       setLoading(false);
     }
   }, [catalogued, category, collected, order, search, page]);
+  // A sync tab can stay open across deployments. Post to the stable JSON
+  // endpoint, then refresh the current filters without a full layout refresh.
+  const currentLibrary = useRef(refreshLibrary);
+  useEffect(() => {
+    currentLibrary.current = refreshLibrary;
+  }, [refreshLibrary]);
+  async function saveStatus(_previous: FormState, data: FormData): Promise<FormState> {
+    try {
+      const response = await fetch("/api/collection/status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ seasonId: data.get("seasonId"), status: data.get("status") }),
+      });
+      const result = await response.json();
+      if (!response.ok || !result.message)
+        return { error: result.error || "收藏未能保存，请重试" };
+    } catch {
+      return { error: "未能确认收藏结果，请刷新片单后重试" };
+    }
+    try {
+      await currentLibrary.current();
+    } catch {
+      return { error: "收藏已保存，片单刷新失败，请重新加载" };
+    }
+    return { message: "收藏状态已保存" };
+  }
   useEffect(() => {
     let alive = true;
     refreshAccount().catch((e) => {
@@ -630,7 +657,7 @@ export default function HongguoLibrary({ enabled }: { enabled: boolean }) {
                       title={row.title}
                       status={row.status}
                       isPrivate={row.private}
-                      onSaved={refreshLibrary}
+                      saveAction={saveStatus}
                     />
                     <Link href={`/subject/${row.seasonId}`}>查看条目 →</Link>
                   </div>

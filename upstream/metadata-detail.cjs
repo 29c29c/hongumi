@@ -201,10 +201,81 @@ async function verifyChapters(title, sid, firstId, counts) {
     throw invalid("INCOMPLETE", "剧集分类未命中", "DRAMA_MISS", counts);
   }
   const general = await generalSearchMatch(title, sid);
-  if (!general)
-    throw invalid("MISMATCH", "搜索未命中", drama ? "GENERAL_MISS" : "SEARCH_MISS", counts);
-  verify(general, "general");
-  return drama ?? general;
+  if (general) {
+    verify(general, "general");
+    return drama ?? general;
+  }
+  if (needsBoth)
+    throw invalid("MISMATCH", "综合搜索未命中", "GENERAL_MISS", counts);
+  // A title search may omit every season. Verify the original ID directly
+  // only when neither tab has a match and the share list agrees with its count.
+  const official = await officialMatch(sid, title, firstId, counts);
+  if (!official)
+    throw invalid("MISMATCH", "搜索和官网均未能核实作品", "SEARCH_MISS", counts);
+  return official;
+}
+
+// Extract just the first serialized object. The script also contains JS
+// after the JSON, and quoted titles or comments can contain braces.
+function officialPage(html) {
+  const marker = /\b_ROUTER_DATA\s*=\s*(?=\{)/.exec(html);
+  if (!marker) return null;
+  const start = marker.index + marker[0].length;
+  let depth = 0, quoted = false;
+  for (let i = start; i < html.length; i++) {
+    const c = html[i];
+    if (quoted && c === "\\") { i++; continue; }
+    if (c === '"') quoted = !quoted;
+    if (quoted) continue;
+    if (c === "{") depth++;
+    if (c === "}" && --depth === 0) {
+      try {
+        return parseJson(html.slice(start, i + 1))?.loaderData?.["player_(series_id)/page"];
+      } catch { return null; }
+    }
+  }
+  return null;
+}
+
+async function officialMatch(sid, title, firstId, counts) {
+  await Safeguards.throttle().wait();
+  if (lastRisk && Date.now() < blockedUntil) throw lastRisk;
+  // The optional website can be unavailable even when the App APIs work.
+  // Keep this item's delayed retry instead of failing the entire batch.
+  let response;
+  try {
+    response = await Http.send({
+      url: "https://hongguoduanju.com/player/" + sid,
+      method: "GET", headers: { Accept: "text/html" },
+      timeoutMs: 6000, followRedirect: false,
+    });
+  } catch (error) {
+    if (error instanceof Safeguards.RiskControlError ||
+        error instanceof Safeguards.AuthExpiredError) throw error;
+    return null;
+  }
+  if (response.status === 404 || response.status >= 500 ||
+      (response.status >= 300 && response.status < 400)) return null;
+  const page = officialPage(responseText(response));
+  const series = page?.seriesDetail;
+  if (!series?.series_id || !page.series_id) return null;
+  if (series.series_id !== sid || page.series_id !== sid)
+    throw invalid("MISMATCH", "官网作品身份冲突", "OFFICIAL_ID", counts);
+  const count = Number(series.episode_cnt);
+  if (!Number.isSafeInteger(count) || count < 1 || count > 10000) return null;
+  counts.official = count;
+  if (count !== counts.listed)
+    throw invalid("INCOMPLETE", "官网集数不一致", "OFFICIAL_COUNT", counts);
+  // The website only exposes a preview. Never substitute it for chapter_ids.
+  const key = Array.isArray(series.vid_list) && series.vid_list[0];
+  const first = typeof key === "string" && page.accessibleEpisodeTargets?.[key];
+  if (typeof first !== "string" || !/^\d{8,30}$/.test(first)) return null;
+  if (first !== firstId)
+    throw invalid("MISMATCH", "官网首集身份冲突", "OFFICIAL_FIRST", counts);
+  return {
+    series_id: sid, title, episode_cnt: count, first_vid: first,
+    series_status: series.series_episode_info?.series_status,
+  };
 }
 
 async function generalSearchMatch(query, sid) {
